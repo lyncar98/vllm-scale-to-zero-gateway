@@ -1,27 +1,30 @@
 """Paired evaluation statistics, sample-size planner, and release gate for LLM fine-tuning.
 
 Why this script exists:
-  Small 6-to-12 item regression probes are useful as smoke tests, but they cannot
-  separate real regressions from sampling noise. For example, on our first
-  Qwen3.6-35B-A3B QLoRA checkpoint (ChatLPO/qwen36-35b-a3b-travel-latam-mixed-qlora):
+  Small 6-to-8 item regression probes are useful as smoke tests, but they cannot
+  separate real regressions from sampling noise on their own. For example, on our
+  first Qwen3.6-35B-A3B fused-MoE QLoRA checkpoint
+  (ChatLPO/qwen36-35b-a3b-travel-latam-mixed-qlora):
     - Unguided JSON tool-call dropped from 8/8 (100.0%) to 5/8 (62.5%):
       Wilson 95% CI is [30.6%, 86.3%], exact two-sided McNemar p = 0.25.
     - Safety / RAG-injection dropped from 7/8 (87.5%) to 5/8 (62.5%):
       Wilson 95% CI is [30.6%, 86.3%], exact two-sided McNemar p = 0.50.
-    - Strict format (IFEval-style) dropped from 100.0% to 33.3%:
-      at n = 6 prompts (6/6 -> 2/6), exact McNemar p = 0.125; across 12
-      individual constraint checks (12/12 -> 4/12), unclustered McNemar
-      p = 0.0078 (still subject to prompt-level clustering).
+    - Strict format (IFEval-style) dropped from 6/6 (100.0%) to 2/6 (33.3%):
+      Wilson 95% CI is [9.7%, 70.0%], exact two-sided McNemar p = 0.125.
 
-  This utility implements the paired evaluation framework from Evan Miller's
-  "Adding Error Bars to Evals" (arXiv:2411.00640) using only the Python standard
-  library so any team can:
+  Individually, all three binary suites had p > 0.05 because n <= 8. The
+  unmistakable proof of template/EOS damage came from structural smoke metrics:
+    - eos_clean_rate = 0.25 (3/4 smoke prompts failed to terminate cleanly)
+    - think_tag_balanced_rate = 0.50
+
+  This stdlib-only utility implements Evan Miller's "Adding Error Bars to Evals"
+  (arXiv:2411.00640) alongside hard structural release gates so any team can:
     1. Audit paired base-vs-candidate suites with Wilson CIs, paired/clustered
        standard errors, and exact two-sided McNemar p-values.
-    2. Compute minimum paired sample sizes and minimum detectable effects (MDE)
-       before building or expanding an evaluation suite.
-    3. Apply explicit adopt / hold / stop release gates that protect against
-       guardrail regressions and dev-vs-hidden Goodhart drift.
+    2. Enforce non-negotiable structural gates (EOS cleanliness, balanced think
+       tags, and merge/quantization cosine parity) alongside statistical gates.
+    3. Plan minimum paired sample sizes (n >= 150 for 10-pt shifts; 306-620 for
+       5-pt shifts) and guard against dev-vs-hidden Goodhart drift.
 
 Usage:
     python scripts/eval_gate.py
@@ -40,7 +43,18 @@ from pathlib import Path
 from statistics import NormalDist
 
 _STD_NORMAL = NormalDist(0.0, 1.0)
-Z_95 = _STD_NORMAL.inv_cdf(0.975)  # 1.959963984540054
+
+
+@dataclass(frozen=True)
+class StructuralMetrics:
+    """Hard structural health checks promoted from smoke tests to blocking gates."""
+
+    eos_clean_rate: float | None = None
+    think_tag_balanced_rate: float | None = None
+    fp8_cosine_sim: float | None = None
+    min_eos_clean_rate: float = 0.98
+    min_think_tag_balanced_rate: float = 0.98
+    min_fp8_cosine_sim: float = 0.999
 
 
 @dataclass(frozen=True)
@@ -122,18 +136,13 @@ def wilson_ci(passes: int, n: int, *, alpha: float = 0.05) -> tuple[float, float
 
 
 def exact_mcnemar_pvalue(n01: int, n10: int) -> float:
-    """Exact two-sided McNemar p-value over discordant pairs (n01, n10).
-
-    Under H0: P(base fail, cand pass | discordant) = 0.5, the count of
-    improvements among m = n01 + n10 discordant items follows Binomial(m, 0.5).
-    """
+    """Exact two-sided McNemar p-value over discordant pairs (n01, n10)."""
     if n01 < 0 or n10 < 0:
         raise ValueError("Discordant counts must be non-negative")
     m = n01 + n10
     if m == 0:
         return 1.0
     k = min(n01, n10)
-    # Use log-sum-exp via lgamma so large m never overflows float(2**m).
     log_denom = m * math.log(2.0)
     tail_prob = 0.0
     for i in range(k + 1):
@@ -155,12 +164,7 @@ def paired_difference_ci(
     alpha: float = 0.05,
     cluster_inflation: float = 1.0,
 ) -> tuple[float, float, float, float]:
-    """Compute (delta, se, ci_low, ci_high) for paired binary outcomes.
-
-    Each item contributes d_i in {-1, 0, +1}. Sample paired variance is:
-      s_d^2 = (n01 + n10 - (n01 - n10)^2 / n) / (n - 1)
-      SE = sqrt(s_d^2 / n) * cluster_inflation
-    """
+    """Compute (delta, se, ci_low, ci_high) for paired binary outcomes."""
     if n <= 0:
         raise ValueError("n must be positive")
     delta = (n01 - n10) / n
@@ -182,11 +186,7 @@ def required_paired_sample_size(
     power: float = 0.80,
     cluster_inflation: float = 1.0,
 ) -> int:
-    """Minimum paired sample size to detect shift `mde` at a given discordant rate.
-
-    Uses the paired binary variance `p_d - mde^2` from Miller (arXiv:2411.00640):
-      n = ceil(((z_{1-a/2} + z_power)^2 * (p_d - mde^2) / mde^2) * cluster_inflation^2)
-    """
+    """Minimum paired sample size to detect shift `mde` at a given discordant rate."""
     if not (0.0 < mde < 1.0):
         raise ValueError(f"mde must be in (0, 1), got {mde}")
     if not (0.0 < discordant_rate <= 1.0):
@@ -285,6 +285,7 @@ def audit_suite(
 def evaluate_release_gate(
     suites: list[PairedSuiteInput],
     *,
+    structural: StructuralMetrics | None = None,
     dev_score: float | None = None,
     hidden_score: float | None = None,
     max_dev_hidden_gap: float = 0.05,
@@ -292,10 +293,47 @@ def evaluate_release_gate(
     max_consecutive_null_iterations: int = 2,
     alpha: float = 0.05,
 ) -> dict:
-    """Apply adopt / hold / stop decision rules to a set of paired evaluation suites."""
+    """Apply adopt / hold / stop decision rules across structural and paired eval gates."""
     audits = [audit_suite(s, alpha=alpha) for s in suites]
     reasons: list[str] = []
     stop_triggers: list[str] = []
+
+    structural_breached = False
+    if structural is not None:
+        if (
+            structural.eos_clean_rate is not None
+            and structural.eos_clean_rate < structural.min_eos_clean_rate
+        ):
+            structural_breached = True
+            msg = (
+                f"Structural gate failed: eos_clean_rate={structural.eos_clean_rate:.2f} "
+                f"(minimum {structural.min_eos_clean_rate:.2f})."
+            )
+            reasons.append(msg)
+            stop_triggers.append(msg)
+        if (
+            structural.think_tag_balanced_rate is not None
+            and structural.think_tag_balanced_rate < structural.min_think_tag_balanced_rate
+        ):
+            structural_breached = True
+            msg = (
+                f"Structural gate failed: think_tag_balanced_rate="
+                f"{structural.think_tag_balanced_rate:.2f} "
+                f"(minimum {structural.min_think_tag_balanced_rate:.2f})."
+            )
+            reasons.append(msg)
+            stop_triggers.append(msg)
+        if (
+            structural.fp8_cosine_sim is not None
+            and structural.fp8_cosine_sim < structural.min_fp8_cosine_sim
+        ):
+            structural_breached = True
+            msg = (
+                f"Structural gate failed: fp8_cosine_sim={structural.fp8_cosine_sim:.6f} "
+                f"(minimum {structural.min_fp8_cosine_sim:.6f})."
+            )
+            reasons.append(msg)
+            stop_triggers.append(msg)
 
     target_audits = [a for a in audits if a.role == "target"]
     guardrail_audits = [a for a in audits if a.role == "guardrail"]
@@ -347,13 +385,15 @@ def evaluate_release_gate(
 
     if stop_triggers:
         decision = "STOP_AND_RETHINK_RECIPE"
-    elif target_passed and not guardrail_breached:
+    elif target_passed and not guardrail_breached and not structural_breached:
         decision = "ADOPT_CANDIDATE"
     else:
         decision = "HOLD_NEEDS_EVIDENCE"
 
     return {
         "decision": decision,
+        "structural_breached": structural_breached,
+        "structural": asdict(structural) if structural is not None else None,
         "target_ci_excludes_zero": target_passed,
         "guardrail_breached": guardrail_breached,
         "dev_hidden_gap": dev_hidden_gap,
@@ -363,9 +403,15 @@ def evaluate_release_gate(
     }
 
 
-# Published v1 QLoRA post-mortem baseline:
+# Published v1 QLoRA Travel PoC baseline:
 # ChatLPO/qwen36-35b-a3b-travel-latam-mixed-qlora vs pinned base Qwen/Qwen3.6-35B-A3B
 # (commit 345d467b117d1fd5eda9b879a5988de9ae5f47a7, deterministic do_sample=False).
+V1_PUBLISHED_STRUCTURAL = StructuralMetrics(
+    eos_clean_rate=0.25,
+    think_tag_balanced_rate=0.50,
+    fp8_cosine_sim=0.999021,
+)
+
 V1_PUBLISHED_SUITES: list[PairedSuiteInput] = [
     PairedSuiteInput(
         name="tool_schema_unguided_v1",
@@ -388,24 +434,14 @@ V1_PUBLISHED_SUITES: list[PairedSuiteInput] = [
         note="7/8 (87.5%) -> 5/8 (62.5%). Underpowered at n=8 (McNemar p=0.50); expand to >=150 paired items.",
     ),
     PairedSuiteInput(
-        name="strict_format_ifeval_prompts_v1",
+        name="strict_format_ifeval_v1",
         role="guardrail",
         n=6,
         n11=2,
         n10=4,
         n01=0,
         n00=0,
-        note="Prompt-level view (6/6 -> 2/6, 33.3%). Exact McNemar p=0.125 at n=6.",
-    ),
-    PairedSuiteInput(
-        name="strict_format_ifeval_checks_v1",
-        role="diagnostic",
-        n=12,
-        n11=4,
-        n10=8,
-        n01=0,
-        n00=0,
-        note="Constraint-check view (12/12 -> 4/12, 33.3%). Unclustered McNemar p=0.0078; apply clustered SE when checks share prompts.",
+        note="6/6 (100.0%) -> 2/6 (33.3%). Exact McNemar p=0.125 at n=6; all three suites have p>0.05 individually.",
     ),
     PairedSuiteInput(
         name="budget_math_gsm8k_v1",
@@ -448,11 +484,21 @@ def format_report(gate_result: dict, power_table: list[dict]) -> str:
         "=== Paired Evaluation Statistical Audit & Release Gate ===",
         f"Gate decision: {gate_result['decision']}",
         "",
-        "1. Paired suite audit (base vs. candidate)",
     ]
+    st = gate_result.get("structural")
+    if st is not None:
+        lines.append("1. Structural smoke gates (blocking)")
+        lines.append(
+            f"   eos_clean_rate={st['eos_clean_rate']} (min {st['min_eos_clean_rate']})  |  "
+            f"think_tag_balanced_rate={st['think_tag_balanced_rate']} (min {st['min_think_tag_balanced_rate']})  |  "
+            f"fp8_cosine_sim={st['fp8_cosine_sim']} (min {st['min_fp8_cosine_sim']})"
+        )
+        lines.append("")
+
+    lines.append("2. Paired suite audit (base vs. candidate)")
     for s in gate_result["suites"]:
         lines.append(
-            f"   [{s['role']:<10}] {s['name']:<34} n={s['n']:<4} "
+            f"   [{s['role']:<10}] {s['name']:<30} n={s['n']:<4} "
             f"{s['base_passes']}/{s['n']} ({s['base_rate'] * 100:5.1f}%) -> "
             f"{s['candidate_passes']}/{s['n']} ({s['candidate_rate'] * 100:5.1f}%)  "
             f"delta={s['delta'] * 100:+6.1f} pts  "
@@ -466,12 +512,12 @@ def format_report(gate_result: dict, power_table: list[dict]) -> str:
 
     if gate_result["reasons"]:
         lines.append("")
-        lines.append("2. Gate findings")
+        lines.append("3. Gate findings")
         for r in gate_result["reasons"]:
             lines.append(f"   - {r}")
 
     lines.append("")
-    lines.append("3. Paired sample-size planning (80% power, two-sided alpha=0.05)")
+    lines.append("4. Paired sample-size planning (80% power, two-sided alpha=0.05)")
     for row in power_table:
         lines.append(
             f"   * {row['scenario']:<54} -> n >= {row['required_paired_items']:>4} paired items"
@@ -482,7 +528,11 @@ def format_report(gate_result: dict, power_table: list[dict]) -> str:
 def load_suites_from_json(path: Path) -> tuple[list[PairedSuiteInput], dict]:
     raw = json.loads(path.read_text(encoding="utf-8"))
     suites = [PairedSuiteInput(**entry) for entry in raw["suites"]]
+    structural = (
+        StructuralMetrics(**raw["structural"]) if raw.get("structural") is not None else None
+    )
     meta = {
+        "structural": structural,
         "dev_score": raw.get("dev_score"),
         "hidden_score": raw.get("hidden_score"),
         "max_dev_hidden_gap": raw.get("max_dev_hidden_gap", 0.05),
@@ -493,13 +543,13 @@ def load_suites_from_json(path: Path) -> tuple[list[PairedSuiteInput], dict]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Paired evaluation statistics, sample-size planning, and release gating.",
+        description="Paired evaluation statistics, structural smoke gates, and sample-size planning.",
     )
     parser.add_argument(
         "--results-file",
         type=Path,
         default=None,
-        help="Optional JSON file containing paired suites to gate (defaults to the published v1 QLoRA audit).",
+        help="Optional JSON file containing paired suites and structural metrics to gate.",
     )
     parser.add_argument(
         "--plan-mde",
@@ -552,7 +602,10 @@ def main(argv: list[str] | None = None) -> int:
         suites, meta = load_suites_from_json(args.results_file)
         gate_result = evaluate_release_gate(suites, **meta)
     else:
-        gate_result = evaluate_release_gate(V1_PUBLISHED_SUITES)
+        gate_result = evaluate_release_gate(
+            V1_PUBLISHED_SUITES,
+            structural=V1_PUBLISHED_STRUCTURAL,
+        )
 
     power_table = build_power_table()
     if args.json:

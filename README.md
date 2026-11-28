@@ -23,31 +23,37 @@ caller ──▶ [internal NLB] ──▶ inference gateway ──▶ vLLM model
 
 ## What's new in v0.3
 
-1. **Paired evaluation statistics & release-gate CLI ([`scripts/eval_gate.py`](scripts/eval_gate.py))**:
-   - Implements Wilson 95% CIs, exact two-sided McNemar p-values, paired and
-     clustered standard errors, sample-size / MDE planning (`n >= 150` paired
-     items for a 10-pt shift at 20% discordance; `306–620` for 5-pt shifts),
-     and automated adopt / hold / stop gating (including a `<= 5`-pt
-     dev-vs-hidden Goodhart monitor).
-   - Ships with the published v1 QLoRA post-mortem audit
-     ([`ChatLPO/qwen36-35b-a3b-travel-latam-mixed-qlora`](https://huggingface.co/ChatLPO/qwen36-35b-a3b-travel-latam-mixed-qlora))
-     built in so you can reproduce why 8-item regression probes cannot separate
-     real alignment loss from sampling noise.
-2. **Pre-training dataset mixture & contamination auditor ([`scripts/mix_audit.py`](scripts/mix_audit.py))**:
-   - Gates any SFT data mixture before GPU spend on four axes: commercial
-     license eligibility, raw un-templated text share (`0%` target), per-item
-     duplication ratio (`<= 3x`), and targeted self-distilled replay coverage
-     (JSON/tool calls, strict format, bidirectional abstention/RAG defense),
-     plus local JSONL exact-duplicate and 13-gram contamination scanning.
-   - Includes built-in `--profile v1-failed` vs. `--profile v2-staged` comparisons.
+1. **Paired evaluation statistics, structural smoke gates & release-gate CLI ([`scripts/eval_gate.py`](scripts/eval_gate.py))**:
+   - Enforces blocking structural smoke checks (`eos_clean_rate >= 0.98`,
+     `think_tag_balanced_rate >= 0.98`, `fp8_cosine_sim >= 0.999`) alongside
+     Wilson 95% CIs, exact two-sided McNemar p-values, paired and clustered SEs,
+     sample-size / MDE planning (`n >= 150` paired items for a 10-pt shift at
+     20% discordance; `306–620` for 5-pt shifts), and a `<= 5`-pt dev-vs-hidden
+     Goodhart monitor.
+   - Ships with the verified post-mortem audit of our v1 Travel PoC
+     ([`ChatLPO/qwen36-35b-a3b-travel-latam-mixed-qlora`](https://huggingface.co/ChatLPO/qwen36-35b-a3b-travel-latam-mixed-qlora)):
+     all three small binary regression suites (`n=8`, `n=8`, `n=6`) had
+     `p > 0.05` individually, while `eos_clean_rate = 0.25` and
+     `think_tag_balanced_rate = 0.50` proved the template/EOS damage.
+2. **Pre-training SFT mixture, stratum-coverage, DPO-pair & contamination auditor ([`scripts/mix_audit.py`](scripts/mix_audit.py))**:
+   - Gates SFT mixtures before GPU spend on off-template share (`0%` target),
+     stratum coverage (catches alphabetical `SQL LIMIT` truncation), per-item
+     duplication ratio (`<= 3x`), license/redistribution hygiene, targeted
+     self-distilled replay coverage, and 13-gram train/eval contamination.
+   - Audits DPO preference JSONLs (`--dpo-jsonl`) to catch length-hacking
+     imbalances (e.g., `chosen` 3.4× longer than `rejected`) and repeated stub
+     negatives before DPO training.
+   - Includes built-in `--profile v1-poc` vs. `--profile v2-domain` (12,000-row
+     68.3% domain / 31.7% replay, 100% ChatML) comparisons.
 3. **Sanitized Qwen3.6-35B-A3B hillclimb recipes & post-mortem guide**
    ([`recipes/qwen36-hillclimb/`](recipes/qwen36-hillclimb/),
    [`docs/finetuning-hillclimb-recipe.md`](docs/finetuning-hillclimb-recipe.md)):
-   - Reference `bf16` LoRA SFT config (96 GB GPU, GQA + Gated DeltaNet + routed
-     & shared expert targets, non-thinking Qwen3-Coder XML template with
-     empty-think loss masking), verifier-ranked DPO + NLL anchor config
-     (`sigmoid + sft` to prevent likelihood displacement), and a post-hoc
-     `λ`-sweep + BF16-to-FP8 merge runbook for single-L40S vLLM serving.
+   - Reference SFT config (covering both 96 GB `bf16` PEFT LoRA and verified
+     32 GB `experts4bit-qlora` fallback, with mandatory official chat template,
+     `assistant_only_loss`, empty-think masking, and held-out `eval_dataset`),
+     non-OOM DPO + NLL anchor config (`precompute_ref_log_probs: true`,
+     length-matched hard negatives), and an immutable merged-FP8 / merge-time
+     `λ`-sweep runbook for single-L40S serving.
 
 ## What's new in v0.2
 
@@ -151,9 +157,9 @@ python scripts/size_kv_cache.py --sizing-mode qwen-128k
 python scripts/eval_gate.py
 python scripts/eval_gate.py --plan-mde 0.10 --discordant-rate 0.20
 
-# 3. Audit an SFT dataset mixture for license, raw-text, duplication, and replay risks (v0.3):
-python scripts/mix_audit.py --profile v1-failed
-python scripts/mix_audit.py --profile v2-staged
+# 3. Audit an SFT dataset mixture or DPO pair file before GPU spend (v0.3):
+python scripts/mix_audit.py --profile v1-poc
+python scripts/mix_audit.py --profile v2-domain
 
 cd gateway
 python -m venv .venv && .venv/bin/pip install -e ".[dev]"
@@ -162,7 +168,7 @@ python -m venv .venv && .venv/bin/pip install -e ".[dev]"
 # refuses to boot if auth is required but no key is set.
 GATEWAY_REQUIRE_AUTH=false .venv/bin/uvicorn app.main:app --port 8080
 
-.venv/bin/pytest -q   # 73 tests, no GPU or network needed
+.venv/bin/pytest -q   # 76 tests, no GPU or network needed
 ```
 
 ## Deploying the whole stack

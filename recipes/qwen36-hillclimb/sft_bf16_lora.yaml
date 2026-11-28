@@ -1,47 +1,52 @@
-# Sanitized Reference SFT Config: Qwen3.6-35B-A3B bf16 LoRA (96 GB GPU)
+# Sanitized Reference SFT Config: Qwen3.6-35B-A3B (Stage 1)
 #
-# Reference template for Stage 1 of the verifier-driven hillclimb recipe.
-# Replaces 4-bit NF4 QLoRA (which has known quantization gaps on 256-expert
-# MoE checkpoints and introduces an NF4-train / BF16-merge mismatch) with
-# bf16 LoRA (~74 GB peak VRAM -> fits on 1x 96 GB GPU such as AWS g7e.2xlarge
-# / g7e.4xlarge with RTX PRO 6000).
+# Supports two verified hardware paths:
+#   Path A (Preferred when 96 GB GPU capacity is available, e.g. AWS g7e.4xlarge):
+#     bf16 PEFT LoRA (~74 GB peak VRAM), max_seq_length=8192, standard PEFT
+#     adapter_config.json, enabling a clean ablation of Gated DeltaNet +
+#     shared_expert targets alongside GQA + routed experts.
+#   Path B (Verified 32 GB GPU fallback via fused-MoE 4-bit NF4 QLoRA):
+#     experts4bit-qlora (>=0.58, grouped_nf4, host expert residency),
+#     max_seq_length=4096, train_attention=true + train_experts=true. Merge
+#     parity already verified at 0.0 max BF16 rounding error and 0.999996 BF16 /
+#     0.999021 FP8 cosine similarity.
 #
-# Adapt dataset paths and experiment tracking to your own training stack
-# (e.g., TRL / ms-swift / NeMo AutoModel).
+# Regardless of hardware path, the critical fixes over our v1 Travel PoC are:
+#   1. 100% official Qwen3.6 chat template (zero raw plain-text or markdown rows)
+#   2. assistant_only_loss=true with empty <think>\n\n</think> masked
+#   3. Stratified held-out eval_dataset (so eval_loss is actually measured)
 
 model:
   repo_id: "Qwen/Qwen3.6-35B-A3B"
   # Pin a full commit SHA rather than a moving branch pointer.
   revision: "345d467b117d1fd5eda9b879a5988de9ae5f47a7"
   dtype: "bfloat16"
+  # Path A (96 GB GPU): load_in_4bit: false
+  # Path B (32 GB GPU): fused-MoE grouped_nf4 via experts4bit-qlora >= 0.58
   load_in_4bit: false
   language_model_only: true
   freeze_vision_tower: true
 
 template:
-  # Render every training row through the official tokenizer chat template so
-  # training matches vLLM serving (--tool-call-parser qwen3_coder) exactly.
+  # Render every training row through tokenizer.apply_chat_template(..., tools=...,
+  # enable_thinking=False) so training matches non-thinking utility serving
+  # (--tool-call-parser qwen3_coder) exactly.
+  # Note: if a separate chat route streams reasoning tokens (--reasoning-parser qwen3),
+  # do NOT drop thinking traces from that route's SFT mix.
   use_official_chat_template: true
   enable_thinking: false
-  # Non-thinking Qwen3.6 emits an empty <think>\n\n</think> prefix; keep it in
-  # the rendered sequence but mask it out of the loss alongside system, user,
-  # and tool-response turns.
   add_non_thinking_prefix: true
   loss_mask_empty_think: true
-  loss_on_all_assistant_turns: true # includes assistant tool-call turns
+  assistant_only_loss: true # includes assistant tool-call turns; masks system/user/tool_response
 
 lora:
   r: 16
   lora_alpha: 32
   lora_dropout: 0.0
-  # Target all linear projections across full-attention (10 GQA layers),
-  # Gated DeltaNet (30 linear-attention layers), routed experts (256), and the
-  # shared expert. Keep the MoE router, shared_expert_gate, and DeltaNet decay
-  # gates (in_proj_a, in_proj_b) frozen.
-  #
-  # Run one paired ablation with DeltaNet modules (in_proj_qkv, in_proj_z,
-  # out_proj) on vs. off; if serving live adapters without merging, verify
-  # EOS termination on your vLLM version (see lambda_sweep_and_merge.md).
+  # Core targets (both Path A and Path B):
+  #   q_proj, k_proj, v_proj, o_proj + routed experts (gate/up/down_proj)
+  # Path A ablation targets (96 GB bf16 PEFT LoRA):
+  #   add Gated DeltaNet (in_proj_qkv, in_proj_z, out_proj) + shared_expert.*
   target_modules:
     - q_proj
     - k_proj
@@ -65,9 +70,9 @@ lora:
 training:
   objective: "sft"
   num_train_epochs: 1
-  max_seq_length: 8192
+  max_seq_length: 4096            # 4096 safe on 32 GB fallback; raise to 8192 on 96 GB bf16
   per_device_train_batch_size: 1
-  gradient_accumulation_steps: 16 # effective batch ~16 (LoRA is sensitive to huge batches)
+  gradient_accumulation_steps: 16 # effective batch ~16
   learning_rate: 1.0e-4           # halved from 2e-4 to reduce alignment drift
   lr_scheduler_type: "cosine_with_min_lr"
   min_lr: 1.0e-5
@@ -75,18 +80,19 @@ training:
   weight_decay: 0.01
   router_aux_loss_coef: 1.0e-6    # 0.0 or 1e-6
   gradient_checkpointing: true
-  # Only enable sequence packing if your trainer passes cu_seqlens into the
-  # FLA Gated DeltaNet kernels (and resets causal-conv1d state at document
-  # boundaries). Otherwise recurrent state leaks across packed examples.
+  # Keep packing=false unless cu_seqlens is verified to isolate Gated DeltaNet
+  # recurrent state and causal-conv1d state across document boundaries.
   packing: false
+  eval_strategy: "steps"
+  eval_steps: 100                 # measure real eval_loss on a 500-800 row stratified holdout
   seed: 42
 
 data:
   # Audit with `python scripts/mix_audit.py --manifest <your_mix.json>` first.
-  # Expected shape: ~11-12k unique chat-templated rows, 0% raw un-templated text,
-  # ~57% domain + ~7% synthetic planning + ~36% base-model self-distilled replay
-  # (JSON/tool calls incl. no-call, strict format, bidirectional abstention/RAG).
-  train_file: "data/sft_v2_mix_train.jsonl"
-  eval_file: "data/sft_v2_mix_dev.jsonl"
-  require_zero_raw_text: true
-  require_commercial_safe_licenses: true
+  # Target shape: ~12,000 unique chat-templated rows, 0% off-template text,
+  # ~68.3% stratified domain data (all strata covered, zero SQL LIMIT truncation)
+  # + ~31.7% verifier-filtered base-model self-distilled replay.
+  train_file: "data/sft_v2_domain_train.jsonl"
+  eval_file: "data/sft_v2_domain_eval.jsonl"
+  require_zero_off_template_rows: true
+  require_full_stratum_coverage: true

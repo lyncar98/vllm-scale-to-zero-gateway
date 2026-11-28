@@ -1,64 +1,58 @@
-# Adapter λ-Sweep, Merging, and FP8 Serving Runbook
+# Adapter λ-Sweep, BF16-to-FP8 Merging, and Single-L40S vLLM Serving Runbook
 
-Serving a fine-tuned hybrid MoE (`Qwen3.6-35B-A3B`: 30 Gated DeltaNet layers +
-10 GQA layers + 256 routed experts + 1 shared expert) on a single 48 GB L40S
-(`44.99 GiB` physical VRAM) introduces two practical choices: **how strongly to
-apply the adapter delta (`λ`)** and **whether to serve live LoRA or a merged
-FP8 checkpoint**.
+Our serving architecture mandates **immutable merged FP8 checkpoints baked into
+container images** rather than dynamic vLLM LoRA loading. That eliminates live
+MoE/DeltaNet LoRA runtime risks and per-expert adapter GEMM overhead while
+preserving a clean audit trail from container digest back to pinned weights.
 
-## 1. Cheap triage first: post-hoc λ-sweep (WiSE-FT-style interpolation)
+## 1. Cheap triage first: merge-time λ-sweep (zero retraining compute)
 
-For a LoRA adapter `W = W_0 + (alpha / r) * B A`, scaling the adapter weight by
-`λ in {1.0, 0.8, 0.7, 0.6, 0.5, 0.4}` linearly interpolates between the pinned
-base checkpoint (`λ = 0.0`) and the full fine-tune (`λ = 1.0`).
+Whether an adapter uses standard PEFT (`adapter_config.json`) or a custom
+fused-MoE 4-bit adapter format (e.g., `experts4bit-qlora`), you can run a
+WiSE-FT-style interpolation sweep at **merge time** by scaling the adapter
+multiplier `scaling = (alpha / r) * λ` across `λ in {1.0, 0.7, 0.5, 0.3}`:
 
-Why run a λ-sweep before retraining or shipping:
+- **What it tells you:** If lowering `λ` restores `eos_clean_rate`, balanced
+  `<think>` tags, and strict formatting while retaining domain gains, part of
+  the drop was step-size overshoot. If the `λ` needed to restore formatting
+  erases the domain gain, the fix belongs in the data mixture and template.
+- **Always pick `λ` on the `dev` split** and verify on the held-out test split.
 
-1. **Separates "too much delta" from "wrong-format data".** If pulling `λ` down
-   to `0.6–0.7` restores JSON/format/abstention while preserving domain gains,
-   part of the regression was step-size overshoot. If the `λ` required to
-   restore format erases the domain gain, the root cause is the training data
-   mixture and cannot be tuned away post-hoc.
-2. **Selects the Pareto knee on `dev`.** Always pick `λ` on the dev split and
-   verify on the held-out test split before deployment.
+## 2. BF16 merge -> block-scaled FP8 quantization -> parity + structural gate
 
-## 2. Why we default to merged FP8 on vLLM (with live LoRA as an A/B test)
-
-Current vLLM (`>= 0.19`) supports fused-MoE LoRA, including `Qwen3.6-35B-A3B`.
-However, two documented serving failure modes argue for keeping a **merged FP8**
-artifact as the default production path:
-
-- **MoE backend assertions:** On earlier vLLM releases (e.g., 0.17.0), Qwen3.5
-  MoE LoRA asserted when FlashInfer experts were auto-selected instead of the
-  Triton MoE kernel.
-- **DeltaNet-LoRA runaway generation:** On vLLM 0.23.0, community reports showed
-  Qwen3.5/3.6 adapters targeting Gated DeltaNet `in_proj_*` + `out_proj` could
-  fail to terminate cleanly when served as live `base + LoRA`, while behaving
-  normally once merged into the base weights.
-- **Per-expert LoRA decode overhead:** Evaluating a LoRA GEMM across active
-  routed experts at every layer can add decode latency relative to merged
-  weights. Benchmark both artifacts against your throughput floor (e.g., `>= 50`
-  tok/s) on the target GPU before committing to live multi-adapter serving.
-
-## 3. Merging checklist (BF16 first, then FP8)
-
-Never merge a LoRA adapter into dequantized 4-bit NF4 weights for production
-serving:
+Never merge directly into 4-bit weights for serving:
 
 1. **Verify adapter tensor hygiene:** Confirm no MoE router, `shared_expert_gate`,
-   or unintended DeltaNet decay-gate weights (`in_proj_a`, `in_proj_b`) were
-   modified.
+   or DeltaNet decay gates (`in_proj_a`, `in_proj_b`) were modified.
 2. **Merge into pinned BF16 base weights** (`Qwen/Qwen3.6-35B-A3B` at the exact
-   commit SHA) with the selected `λ` scaling applied at merge time.
-3. **Verify merge parity:** Run deterministic SwiGLU / logit cosine-similarity
-   and KL-divergence checks between `base + scaled LoRA` and the merged BF16
-   checkpoint.
-4. **Quantize merged BF16 -> dynamic `[128, 128]` block-scaled FP8** (e.g., via
-   `llm-compressor` or your FP8 quantizer), and re-run parity checks against the
-   merged BF16 artifact.
-5. **Evaluate the exact deployed FP8 artifact** on the full paired evaluation
-   gate (`scripts/eval_gate.py`) — reporting JSON tool-call accuracy both **with**
-   and **without** vLLM guided decoding (`response_format` / `guided_json`).
-6. **Bake the pinned FP8 artifact** into `model-server/Dockerfile` and serve on
-   `g6e.2xlarge` with `--language-model-only --max-num-seqs 16
-   --tool-call-parser qwen3_coder --reasoning-parser qwen3`.
+   commit SHA) with the selected `λ`. Verify BF16 merge parity (in our v1 PoC,
+   all 240 adapter tensors merged with `0.0` max rounding error and `0.999996`
+   BF16 SwiGLU cosine similarity).
+3. **Quantize merged BF16 -> dynamic `[128, 128]` block-scaled FP8** and check
+   FP8 SwiGLU cosine similarity (`>= 0.999`; v1 achieved `0.999021`, `KL=4e-6`).
+4. **Promote structural smoke tests to hard blockers:** Before baking an image
+   or publishing a checkpoint, enforce **`eos_clean_rate >= 0.98`** and
+   **`think_tag_balanced_rate >= 0.98`** via `scripts/eval_gate.py`. High cosine
+   similarity verifies *math parity* of the merge, not *behavioral health* of
+   the underlying adapter (our v1 PoC passed cosine parity at `0.999021` while
+   failing `eos_clean_rate` at `0.25`).
+
+## 3. Single-L40S vLLM serving checklist (`g6e.2xlarge`, `44.99 GiB` physical VRAM)
+
+1. **Match serving parser flags to training mode:**
+   - **Non-thinking tool-calling utility route (recommended for fast resolvers):**
+     pass `--enable-auto-tool-choice --tool-call-parser qwen3_coder`, omit
+     `--reasoning-parser qwen3` (or enforce `enable_thinking: false` at the
+     gateway/client), and lock synthetic training trajectories to the exact
+     production tool wire schema (including strict nullable optional fields).
+   - **Reasoning chat route:** if `--reasoning-parser qwen3` is active and the
+     application streams reasoning deltas, keep thinking traces in that route's
+     SFT mix rather than training non-thinking only.
+2. **Benchmark removing `--enforce-eager` on L40S:** Running `--enforce-eager`
+   disables CUDA graphs and materially reduces decode tokens/sec. Benchmark
+   enabling CUDA graphs (or piecewise graph capture) alongside a tuned
+   `--max-model-len` (e.g., `49152`–`65536`) against your throughput floor
+   (`>= 50 tok/s`).
+3. **Report JSON tool-call accuracy both unguided and with guided decoding:**
+   vLLM structured decoding (`response_format` / `guided_json`) fixes JSON
+   syntax, not wrong arguments or a wrong decision about whether to call a tool.

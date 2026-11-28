@@ -120,28 +120,33 @@ commonly lacks that grant, which breaks node bring-up with
 `Client.InvalidKMSKey.InvalidState` -- a failure that looks like a capacity or
 quota problem and isn't.
 
-**Audit the SFT data mixture before spending GPU hours.** Our first
-`Qwen3.6-35B-A3B` QLoRA checkpoint (`ChatLPO/qwen36-35b-a3b-travel-latam-mixed-qlora`)
-improved in-domain planning (`+13.2` pts) and budget arithmetic (`+12.5` pts),
-but lost unguided JSON, strict-format, and abstention alignment because `90.9%`
-of steps were un-templated raw text from a research-only corpus and `45` unique
-plans were repeated `~111x`. [`scripts/mix_audit.py`](../scripts/mix_audit.py)
-enforces commercial-license, raw-text, duplication, targeted-replay, and n-gram
-contamination gates before training starts.
+**Audit the SFT data mixture and DPO preference pairs before spending GPU hours.**
+In our first `Qwen3.6-35B-A3B` Travel PoC (`ChatLPO/qwen36-35b-a3b-travel-latam-mixed-qlora`),
+4-bit fused-MoE QLoRA (`experts4bit-qlora`) and BF16/FP8 merge parity worked
+cleanly (`0.0` max BF16 merge rounding error, `0.999021` FP8 cosine similarity),
+but **100% of all 55,000 rows bypassed the official chat template** and 45 unique
+plans were repeated `~111x`, driving `eos_clean_rate` down to `0.25`. Subsequent
+audits of early domain exports also caught alphabetical `SQL LIMIT` truncation
+and cartoon DPO negatives (`3.4x` shorter than `chosen` across only 34 unique
+strings). [`scripts/mix_audit.py`](../scripts/mix_audit.py) gates off-template
+share, stratum coverage, duplication, DPO length/diversity balance, license
+hygiene, and 13-gram contamination before training starts.
 
-**Gate fine-tuned releases with statistically powered paired evals (`n >= 150`).**
-At `n=8`, drops like `8/8 -> 5/8` (`p = 0.25`) and `7/8 -> 5/8` (`p = 0.50`)
-are statistically indistinguishable from sampling noise.
-[`scripts/eval_gate.py`](../scripts/eval_gate.py) implements paired SEs,
-clustered-SE inflation, Wilson 95% CIs, exact McNemar p-values, sample-size
-planning (`~150` paired items for a 10-pt shift at 20% discordance), and a
-dev-vs-hidden Goodhart monitor (`<= 5` pts).
+**Promote structural smoke checks (`eos_clean_rate >= 0.98`) to blocking gates alongside `n >= 150` paired evals.**
+On our v1 PoC, all three small regression suites (`n=8` tool schema `p = 0.25`,
+`n=8` safety `p = 0.50`, `n=6` strict format `p = 0.125`) had `p > 0.05`
+individually because they were underpowered; the unmistakable proof of template
+damage was `eos_clean_rate = 0.25` and `think_tag_balanced_rate = 0.50`.
+[`scripts/eval_gate.py`](../scripts/eval_gate.py) enforces blocking structural
+gates alongside paired/clustered SEs, Wilson 95% CIs, exact McNemar p-values,
+sample-size planning (`n >= 150` for 10-pt shifts), and a dev-vs-hidden Goodhart
+monitor (`<= 5` pts).
 
-**Default to merged FP8 for hybrid MoE serving; benchmark live LoRA separately.**
-While vLLM `>= 0.19` supports fused-MoE LoRA, community reports have flagged
-FlashInfer MoE assertions on earlier releases and runaway generation when
-serving live DeltaNet (`in_proj_*` + `out_proj`) adapters unmerged. Merging
-into pinned BF16 weights at a dev-tuned `λ` before dynamic FP8 quantization
-eliminates both serving risks and per-expert LoRA decode overhead at the cost
-of hot-swappable adapters. See
-[`recipes/qwen36-hillclimb/lambda_sweep_and_merge.md`](../recipes/qwen36-hillclimb/lambda_sweep_and_merge.md).
+**Serve immutable merged FP8 checkpoints baked into container images; align parser flags and benchmark CUDA graphs.**
+Merging into pinned BF16 at a dev-tuned `λ` before dynamic `[128, 128]` FP8
+quantization and baking the artifact into the model-server image gives a clean
+audit trail and avoids live MoE/DeltaNet LoRA runtime complexity. On single-L40S
+vLLM serving, match `--reasoning-parser` and `--tool-call-parser qwen3_coder`
+to the route's training mode (non-thinking for fast utility resolvers) and
+benchmark removing `--enforce-eager` to recover CUDA-graph decode throughput.
+See [`recipes/qwen36-hillclimb/lambda_sweep_and_merge.md`](../recipes/qwen36-hillclimb/lambda_sweep_and_merge.md).

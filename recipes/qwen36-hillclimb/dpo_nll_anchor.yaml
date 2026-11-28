@@ -1,25 +1,24 @@
 # Sanitized Reference DPO + NLL Anchor Config: Qwen3.6-35B-A3B (Stage 2)
 #
-# Why NLL-anchored DPO (TRL loss_type=["sigmoid", "sft"] / rpo_alpha=1.0):
-#   When chosen and rejected responses share most tokens and differ mainly in
-#   citations, authority scope, or a single violated constraint, vanilla DPO is
-#   prone to likelihood displacement (pushing down the log-prob of the chosen
-#   response alongside the rejected one). Adding a length-normalized NLL term
-#   on the winner anchors chosen log-probabilities and prevents citation-length
-#   inflation.
+# Key engineering invariants:
+#   1. NEVER let DPOTrainer deepcopy a 35B model for ref_model (instant OOM).
+#      Merge the SFT adapter into BF16, pass it as init/ref, and enable
+#      `precompute_ref_log_probs: true` so training never holds two 35B copies.
+#   2. Audit preference pairs with `python scripts/mix_audit.py --dpo-jsonl ...`
+#      BEFORE training. Reject cartoon stub negatives (e.g. 3.4x shorter than
+#      chosen or <50% unique rejected strings) — build length-matched
+#      (0.85x-1.15x), domain-specific hard negatives instead.
+#   3. Anchor with a length-normalized NLL term (`loss_type: [sigmoid, sft]`,
+#      `rpo_alpha: 1.0`) to prevent likelihood displacement on citation/grounding
+#      edits and stop verbose length-hacking.
 #
-# Run 2-3 iterative rounds (1.5k-3k pairs per round). Each round merges the
-# previous round's adapter into bf16 to form the new policy init and reference,
-# samples N=8-16 on-policy completions via vLLM, scores them lexicographically
-# with programmatic verifiers, and stops once dev CI includes zero or any
-# guardrail breaches its margin.
+# Run 2 iterative rounds (1.5k-2.5k pairs per round).
 
 model:
-  # Path to the bf16 merged checkpoint from Stage 1 SFT (or previous DPO round).
+  # Path to the merged BF16 checkpoint from Stage 1 SFT (or previous DPO round).
   init_and_ref_model_path: "artifacts/qwen36-35b-a3b-sft-v2-merged-bf16"
   dtype: "bfloat16"
-  # Precompute reference log-probs offline so training does not hold two 35B
-  # parameter copies in VRAM simultaneously.
+  # Critical: avoids holding two 35B parameter copies in memory / deepcopy OOM.
   precompute_ref_log_probs: true
 
 lora:
@@ -46,44 +45,42 @@ dpo:
     - sigmoid
     - sft
   rpo_alpha: 1.0
-  # Length-normalize preference logits (or match chosen/rejected lengths and
-  # citation counts) to prevent verbose citation-ballooning reward hacking.
   length_normalize: true
-  beta: 0.1           # starting grid: {0.05, 0.1, 0.2}; use ~2-5 if fully length-normalized
-  learning_rate: 1.0e-5 # starting grid: {5e-6, 1e-5}
+  beta: 0.1               # starting grid: {0.05, 0.1}
+  learning_rate: 1.0e-5   # starting grid: {5e-6, 1e-5}
   warmup_ratio: 0.10
-  num_train_epochs: 1 # multi-epoch DPO degrades formatting and overfits pairs
-  effective_batch_size: 16 # grid: 16-32
-  max_length: 8192
-  max_prompt_length: 4096
+  num_train_epochs: 1     # multi-epoch DPO degrades formatting and overfits pairs
+  effective_batch_size: 16
+  max_prompt_length: 2048 # raised from 512 so full domain contexts fit unclipped
+  max_length: 4096        # raised from 1024 so grounded plans + citations fit cleanly
   seed: 42
 
 pair_construction:
-  target_pairs_per_round: 2000 # sweet spot: 1,500-3,000 pairs
-  on_policy_samples_per_prompt: 8 # 8-16 via vLLM at temperature 0.8-1.0
-  # Filter near-identical curated pairs (high CHES / very low edit distance)
-  # before training to reduce likelihood displacement.
-  filter_near_duplicate_pairs: true
+  target_pairs_per_round: 2000 # 1,500-2,500 pairs across 2 rounds
+  on_policy_samples_per_prompt: 8 # sampled via vLLM at temperature 0.8-1.0
+  # Enforce length matching to prevent length-hacking reward models:
+  rejected_to_chosen_length_ratio_bounds: [0.85, 1.15]
+  hard_negative_types:
+    - cross_regime_authority_leak
+    - adjacent_level_objective_swap
+    - mismatched_or_fabricated_source_citation
+    - plausible_prose_missing_official_indicators
   lexicographic_verifier_order:
-    - json_schema_and_argument_validity
-    - strict_format_checker
-    - canonical_citation_and_authority_validator
-    - bidirectional_abstention_and_rag_injection_check
-    - calibrated_llm_rubric_judge_tiebreak_only
-  target_mix_shares:
-    curated_grounding_and_authority: 0.35
-    on_policy_citation_verifier: 0.25
-    strict_format_near_misses: 0.15
-    json_tool_call_near_misses: 0.15
-    bidirectional_abstention_and_injection: 0.10 # half unsupported->abstain, half supported->answer
+    - verify_tool_call
+    - verify_format_and_eos
+    - verify_citation_and_authority
+    - verify_bidirectional_abstention_and_rag_injection
+    - calibrated_llm_rubric_judge_tiebreak_only # requires Cohen's kappa >= 0.6
 
 monitoring_and_gates:
   required_metrics:
-    - logps/chosen   # must stay non-decreasing across the epoch
+    - logps/chosen   # must remain non-decreasing across the epoch
     - logps/rejected
     - rewards/margins
     - rewards/accuracies
   # Gate every round with `python scripts/eval_gate.py --results-file ...`
-  # Stop if logps/chosen collapses, over-abstention rises on safe prompts, or
-  # dev-vs-hidden gap exceeds 5 percentage points.
+  # Require eos_clean_rate >= 0.98, think_tag_balanced_rate >= 0.98, and
+  # dev-vs-hidden gap <= 5 percentage points.
+  min_eos_clean_rate: 0.98
+  min_think_tag_balanced_rate: 0.98
   max_dev_hidden_gap: 0.05
