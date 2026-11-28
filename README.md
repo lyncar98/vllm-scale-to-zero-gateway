@@ -14,11 +14,40 @@ to be useful on its own.
 1. [“Plan My Whole Year”: The Request That Made Us Build Our Own Model](https://medium.com/@lyndon.carlson/plan-my-whole-year-the-request-that-made-us-build-our-own-model-18d82c57751a)
 2. [Before Our First Token: Building Inference That's Safe to Turn On](https://medium.com/@lyndon.carlson/before-our-first-token-building-inference-thats-safe-to-turn-on-dfa3d7df6a40)
 3. *The Agent Is the Workload: Sizing Qwen3.6 for Real Agent Tasks*
+4. *Rebuild the Mix, Repair Format, Then Optimize: Fine-Tuning and Hillclimbing Qwen3.6-35B-A3B*
 
 ```
 caller ──▶ [internal NLB] ──▶ inference gateway ──▶ vLLM model server (GPU, scale-to-zero)
              authenticates callers    served-name routing · 503 warming · content-free metering
 ```
+
+## What's new in v0.3
+
+1. **Paired evaluation statistics & release-gate CLI ([`scripts/eval_gate.py`](scripts/eval_gate.py))**:
+   - Implements Wilson 95% CIs, exact two-sided McNemar p-values, paired and
+     clustered standard errors, sample-size / MDE planning (`n >= 150` paired
+     items for a 10-pt shift at 20% discordance; `306–620` for 5-pt shifts),
+     and automated adopt / hold / stop gating (including a `<= 5`-pt
+     dev-vs-hidden Goodhart monitor).
+   - Ships with the published v1 QLoRA post-mortem audit
+     ([`ChatLPO/qwen36-35b-a3b-travel-latam-mixed-qlora`](https://huggingface.co/ChatLPO/qwen36-35b-a3b-travel-latam-mixed-qlora))
+     built in so you can reproduce why 8-item regression probes cannot separate
+     real alignment loss from sampling noise.
+2. **Pre-training dataset mixture & contamination auditor ([`scripts/mix_audit.py`](scripts/mix_audit.py))**:
+   - Gates any SFT data mixture before GPU spend on four axes: commercial
+     license eligibility, raw un-templated text share (`0%` target), per-item
+     duplication ratio (`<= 3x`), and targeted self-distilled replay coverage
+     (JSON/tool calls, strict format, bidirectional abstention/RAG defense),
+     plus local JSONL exact-duplicate and 13-gram contamination scanning.
+   - Includes built-in `--profile v1-failed` vs. `--profile v2-staged` comparisons.
+3. **Sanitized Qwen3.6-35B-A3B hillclimb recipes & post-mortem guide**
+   ([`recipes/qwen36-hillclimb/`](recipes/qwen36-hillclimb/),
+   [`docs/finetuning-hillclimb-recipe.md`](docs/finetuning-hillclimb-recipe.md)):
+   - Reference `bf16` LoRA SFT config (96 GB GPU, GQA + Gated DeltaNet + routed
+     & shared expert targets, non-thinking Qwen3-Coder XML template with
+     empty-think loss masking), verifier-ranked DPO + NLL anchor config
+     (`sigmoid + sft` to prevent likelihood displacement), and a post-hoc
+     `λ`-sweep + BF16-to-FP8 merge runbook for single-L40S vLLM serving.
 
 ## What's new in v0.2
 
@@ -71,11 +100,12 @@ caller ──▶ [internal NLB] ──▶ inference gateway ──▶ vLLM model
 ```
 gateway/        FastAPI gateway: auth, scale-from-zero warming, routing, content-free metering
 model-server/   Dockerfile that bakes a pinned Qwen3.6-35B-A3B-FP8 checkpoint into vLLM v0.19.0
-scripts/        Baseline-driven hybrid KV-cache & GPU instance sizer (size_kv_cache.py)
+scripts/        No-GPU planning & audit CLIs: size_kv_cache.py, eval_gate.py, mix_audit.py
+recipes/        Sanitized Qwen3.6-35B-A3B bf16 LoRA SFT, DPO+NLL, and λ-sweep/FP8 merge templates
 k8s/            Deployments, Services, the NVIDIA device plugin, and an illustrative
                  Karpenter + KEDA scale-from-zero example
 terraform/      EKS cluster, L40S GPU node pool, IRSA roles, the AWS Load Balancer Controller
-docs/           Hybrid DeltaNet + GQA KV-cache sizing math, and design decisions
+docs/           Hybrid DeltaNet + GQA KV sizing, fine-tuning hillclimb recipe, and design decisions
 ```
 
 ## Why a gateway in front of vLLM at all
@@ -112,12 +142,18 @@ instead of reaching a model server at all.
 ## Quickstart (no GPU needed)
 
 ```bash
-# Run the hybrid KV-cache & instance sizer (defaults to 44.99 GiB physical L40S):
+# 1. Run the hybrid KV-cache & instance sizer (defaults to 44.99 GiB physical L40S):
 python scripts/size_kv_cache.py
-
-# Compare per-invocation (49,152) vs. cumulative-2x (98,304) or Qwen 128K (131,072):
 python scripts/size_kv_cache.py --sizing-mode cumulative-2x
 python scripts/size_kv_cache.py --sizing-mode qwen-128k
+
+# 2. Audit paired eval statistics, sample sizes, and release gates (v0.3):
+python scripts/eval_gate.py
+python scripts/eval_gate.py --plan-mde 0.10 --discordant-rate 0.20
+
+# 3. Audit an SFT dataset mixture for license, raw-text, duplication, and replay risks (v0.3):
+python scripts/mix_audit.py --profile v1-failed
+python scripts/mix_audit.py --profile v2-staged
 
 cd gateway
 python -m venv .venv && .venv/bin/pip install -e ".[dev]"
@@ -126,7 +162,7 @@ python -m venv .venv && .venv/bin/pip install -e ".[dev]"
 # refuses to boot if auth is required but no key is set.
 GATEWAY_REQUIRE_AUTH=false .venv/bin/uvicorn app.main:app --port 8080
 
-.venv/bin/pytest -q   # 60 tests, no GPU or network needed
+.venv/bin/pytest -q   # 73 tests, no GPU or network needed
 ```
 
 ## Deploying the whole stack
@@ -209,6 +245,15 @@ and are intentionally documented as unfinished:
 
 ## Further reading
 
+- [`docs/finetuning-hillclimb-recipe.md`](docs/finetuning-hillclimb-recipe.md) --
+  post-mortem of our first `Qwen3.6-35B-A3B` QLoRA checkpoint, why data
+  composition and 8-item probes drove our next iteration, and the staged
+  bf16 LoRA SFT &rarr; verifier-ranked DPO+NLL &rarr; merged-FP8 recipe.
+- [`scripts/eval_gate.py`](scripts/eval_gate.py) and
+  [`scripts/mix_audit.py`](scripts/mix_audit.py) -- standalone paired-eval
+  statistics, sample-size planning, release gating, and SFT mixture auditing.
+- [`recipes/qwen36-hillclimb/`](recipes/qwen36-hillclimb/) -- sanitized YAML
+  templates and `λ`-sweep / FP8 merging runbook.
 - [`docs/kv-cache-sizing.md`](docs/kv-cache-sizing.md) -- why our `v0.1`
   standard-attention sizing doc was wrong for `Qwen3.6-35B-A3B`, how `44.99 GiB`
   physical L40S memory changes the paged KV budget (`~66,544` modeled tokens),

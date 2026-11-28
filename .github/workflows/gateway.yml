@@ -5,11 +5,13 @@ on:
     paths:
       - "gateway/**"
       - "scripts/**"
+      - "recipes/**"
       - ".github/workflows/gateway.yml"
   pull_request:
     paths:
       - "gateway/**"
       - "scripts/**"
+      - "recipes/**"
       - ".github/workflows/gateway.yml"
 
 jobs:

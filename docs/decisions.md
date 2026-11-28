@@ -119,3 +119,29 @@ on whatever key encrypts the node root volumes. An account-default EBS key
 commonly lacks that grant, which breaks node bring-up with
 `Client.InvalidKMSKey.InvalidState` -- a failure that looks like a capacity or
 quota problem and isn't.
+
+**Audit the SFT data mixture before spending GPU hours.** Our first
+`Qwen3.6-35B-A3B` QLoRA checkpoint (`ChatLPO/qwen36-35b-a3b-travel-latam-mixed-qlora`)
+improved in-domain planning (`+13.2` pts) and budget arithmetic (`+12.5` pts),
+but lost unguided JSON, strict-format, and abstention alignment because `90.9%`
+of steps were un-templated raw text from a research-only corpus and `45` unique
+plans were repeated `~111x`. [`scripts/mix_audit.py`](../scripts/mix_audit.py)
+enforces commercial-license, raw-text, duplication, targeted-replay, and n-gram
+contamination gates before training starts.
+
+**Gate fine-tuned releases with statistically powered paired evals (`n >= 150`).**
+At `n=8`, drops like `8/8 -> 5/8` (`p = 0.25`) and `7/8 -> 5/8` (`p = 0.50`)
+are statistically indistinguishable from sampling noise.
+[`scripts/eval_gate.py`](../scripts/eval_gate.py) implements paired SEs,
+clustered-SE inflation, Wilson 95% CIs, exact McNemar p-values, sample-size
+planning (`~150` paired items for a 10-pt shift at 20% discordance), and a
+dev-vs-hidden Goodhart monitor (`<= 5` pts).
+
+**Default to merged FP8 for hybrid MoE serving; benchmark live LoRA separately.**
+While vLLM `>= 0.19` supports fused-MoE LoRA, community reports have flagged
+FlashInfer MoE assertions on earlier releases and runaway generation when
+serving live DeltaNet (`in_proj_*` + `out_proj`) adapters unmerged. Merging
+into pinned BF16 weights at a dev-tuned `λ` before dynamic FP8 quantization
+eliminates both serving risks and per-expert LoRA decode overhead at the cost
+of hot-swappable adapters. See
+[`recipes/qwen36-hillclimb/lambda_sweep_and_merge.md`](../recipes/qwen36-hillclimb/lambda_sweep_and_merge.md).
