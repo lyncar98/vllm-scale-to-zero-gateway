@@ -8,9 +8,15 @@
 #      BEFORE training. Reject cartoon stub negatives (e.g. 3.4x shorter than
 #      chosen or <50% unique rejected strings) — build length-matched
 #      (0.85x-1.15x), domain-specific hard negatives instead.
-#   3. Anchor with a length-normalized NLL term (`loss_type: [sigmoid, sft]`,
-#      `rpo_alpha: 1.0`) to prevent likelihood displacement on citation/grounding
-#      edits and stop verbose length-hacking.
+#   3. Add ONE NLL anchor to prevent likelihood displacement on citation/grounding
+#      edits without double-counting:
+#      - In TRL >= 0.12, use `loss_type: ["sigmoid", "sft"]` with `loss_weights`
+#        (and leave `rpo_alpha` unset / null — setting BOTH `loss_type` with
+#        `"sft"` AND `rpo_alpha` double-counts the NLL term).
+#      - Note that TRL's `"sft"` loss averages per-token NLL (length-normalized),
+#        whereas standard `"sigmoid"` DPO sums sequence log-probs. Control
+#        DPO length bias via length-matched pairs (0.85x-1.15x) and optional
+#        `ld_alpha` length-desensitized DPO.
 #
 # Run 2 iterative rounds (1.5k-2.5k pairs per round).
 
@@ -41,11 +47,15 @@ lora:
     - shared_expert.down_proj
 
 dpo:
+  # TRL >= 0.12 multi-loss form (do NOT also set rpo_alpha, which double-counts NLL).
   loss_type:
     - sigmoid
     - sft
-  rpo_alpha: 1.0
-  length_normalize: true
+  loss_weights:
+    - 1.0 # standard DPO preference term (length-controlled via pair matching + optional ld_alpha)
+    - 1.0 # length-normalized (per-token mean) SFT NLL anchor on chosen responses
+  rpo_alpha: null # explicitly unset to avoid double-counting with "sft" in loss_type
+  ld_alpha: null  # optional: set e.g. 1.0 to enable length-desensitized DPO on the sigmoid term
   beta: 0.1               # starting grid: {0.05, 0.1}
   learning_rate: 1.0e-5   # starting grid: {5e-6, 1e-5}
   warmup_ratio: 0.10
@@ -79,8 +89,8 @@ monitoring_and_gates:
     - rewards/margins
     - rewards/accuracies
   # Gate every round with `python scripts/eval_gate.py --results-file ...`
-  # Require eos_clean_rate >= 0.98, think_tag_balanced_rate >= 0.98, and
-  # dev-vs-hidden gap <= 5 percentage points.
+  # Require eos_clean_rate >= 0.98 (measured on >=150 paired prompts),
+  # think_tag_balanced_rate >= 0.98, and dev-vs-hidden gap <= 5 pts.
   min_eos_clean_rate: 0.98
   min_think_tag_balanced_rate: 0.98
   max_dev_hidden_gap: 0.05

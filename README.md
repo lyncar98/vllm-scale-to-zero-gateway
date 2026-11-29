@@ -14,7 +14,7 @@ to be useful on its own.
 1. [“Plan My Whole Year”: The Request That Made Us Build Our Own Model](https://medium.com/@lyndon.carlson/plan-my-whole-year-the-request-that-made-us-build-our-own-model-18d82c57751a)
 2. [Before Our First Token: Building Inference That's Safe to Turn On](https://medium.com/@lyndon.carlson/before-our-first-token-building-inference-thats-safe-to-turn-on-dfa3d7df6a40)
 3. *The Agent Is the Workload: Sizing Qwen3.6 for Real Agent Tasks*
-4. *Rebuild the Mix, Repair Format, Then Optimize: Fine-Tuning and Hillclimbing Qwen3.6-35B-A3B*
+4. *Fine-Tuning a 35B Hybrid MoE Broke Our Model's EOS Termination: A Post-Mortem and Staged Hillclimb Recipe*
 
 ```
 caller ──▶ [internal NLB] ──▶ inference gateway ──▶ vLLM model server (GPU, scale-to-zero)
@@ -24,17 +24,19 @@ caller ──▶ [internal NLB] ──▶ inference gateway ──▶ vLLM model
 ## What's new in v0.3
 
 1. **Paired evaluation statistics, structural smoke gates & release-gate CLI ([`scripts/eval_gate.py`](scripts/eval_gate.py))**:
-   - Enforces blocking structural smoke checks (`eos_clean_rate >= 0.98`,
-     `think_tag_balanced_rate >= 0.98`, `fp8_cosine_sim >= 0.999`) alongside
-     Wilson 95% CIs, exact two-sided McNemar p-values, paired and clustered SEs,
-     sample-size / MDE planning (`n >= 150` paired items for a 10-pt shift at
-     20% discordance; `306–620` for 5-pt shifts), and a `<= 5`-pt dev-vs-hidden
-     Goodhart monitor.
-   - Ships with the verified post-mortem audit of our v1 Travel PoC
+   - Enforces blocking structural invariant checks (`eos_clean_rate >= 0.98`,
+     `think_tag_balanced_rate >= 0.98`, `fp8_cosine_sim >= 0.999` with exact
+     binomial lower-tail p-values) alongside exact small-sample McNemar bounds
+     (at `n=8`, reaching `p < 0.05` requires 6/8 = 75 pts; at `n=6`, all 6/6 =
+     100 pts), Wilson 95% CIs, paired/clustered SEs, sample-size planning
+     (`n >= 150` paired items for a 10-pt shift at 20% discordance; `306–621`
+     for 5-pt shifts), and a `<= 5`-pt dev-vs-hidden Goodhart monitor.
+   - Ships with the post-mortem audit of our v1 Travel PoC
      ([`ChatLPO/qwen36-35b-a3b-travel-latam-mixed-qlora`](https://huggingface.co/ChatLPO/qwen36-35b-a3b-travel-latam-mixed-qlora)):
-     all three small binary regression suites (`n=8`, `n=8`, `n=6`) had
-     `p > 0.05` individually, while `eos_clean_rate = 0.25` and
-     `think_tag_balanced_rate = 0.50` proved the template/EOS damage.
+     all three small comparative regression suites (`n=8`, `n=8`, `n=6`) had
+     `p > 0.05` individually, while `eos_clean_rate = 0.25` (1/4 smoke prompts,
+     exact binomial `p = 3.2e-5` against `>= 98%`) triggered an immediate
+     blocking smoke alarm pending paired `n >= 150` verification.
 2. **Pre-training SFT mixture, stratum-coverage, DPO-pair & contamination auditor ([`scripts/mix_audit.py`](scripts/mix_audit.py))**:
    - Gates SFT mixtures before GPU spend on off-template share (`0%` target),
      stratum coverage (catches alphabetical `SQL LIMIT` truncation), per-item
@@ -168,7 +170,7 @@ python -m venv .venv && .venv/bin/pip install -e ".[dev]"
 # refuses to boot if auth is required but no key is set.
 GATEWAY_REQUIRE_AUTH=false .venv/bin/uvicorn app.main:app --port 8080
 
-.venv/bin/pytest -q   # 76 tests, no GPU or network needed
+.venv/bin/pytest -q   # 78 tests, no GPU or network needed
 ```
 
 ## Deploying the whole stack

@@ -455,7 +455,7 @@ PROFILES: dict[str, list[MixBlock]] = {
             verified_with_programmatic_checker=True,
             covered_strata=100,
             total_expected_strata=109,
-            note="Stratified A-Z across all progression families (fixes alphabetical SQL LIMIT truncation).",
+            note="Stratified A-Z across all 109 multi-grade progression families (1 of 110 total subject families is single-grade; fixes alphabetical SQL LIMIT truncation).",
         ),
         MixBlock(
             name="verifier_passed_unit_year_plans",

@@ -1,30 +1,35 @@
-"""Paired evaluation statistics, sample-size planner, and release gate for LLM fine-tuning.
+"""Paired evaluation statistics, structural smoke gates, and release gate for LLM fine-tuning.
 
 Why this script exists:
-  Small 6-to-8 item regression probes are useful as smoke tests, but they cannot
-  separate real regressions from sampling noise on their own. For example, on our
-  first Qwen3.6-35B-A3B fused-MoE QLoRA checkpoint
+  Small 6-to-8 item regression probes are useful as smoke detectors, but they
+  cannot separate real regressions from sampling noise on their own. For an
+  exact two-sided McNemar test at alpha = 0.05, reaching p < 0.05 requires at
+  least 6 discordant items flipping in the same direction (2 * 0.5^6 = 0.03125;
+  5 flips gives p = 0.0625). That means:
+    - At n = 8, the smallest observable shift that can reach p < 0.05 is 6/8
+      (a 75.0 percentage-point drop).
+    - At n = 6, all 6/6 items must flip in the same direction (a 100.0-point drop).
+
+  On our first Qwen3.6-35B-A3B Travel PoC checkpoint
   (ChatLPO/qwen36-35b-a3b-travel-latam-mixed-qlora):
     - Unguided JSON tool-call dropped from 8/8 (100.0%) to 5/8 (62.5%):
-      Wilson 95% CI is [30.6%, 86.3%], exact two-sided McNemar p = 0.25.
+      fine-tuned pass-rate Wilson 95% CI [30.6%, 86.3%], exact McNemar p = 0.25.
     - Safety / RAG-injection dropped from 7/8 (87.5%) to 5/8 (62.5%):
-      Wilson 95% CI is [30.6%, 86.3%], exact two-sided McNemar p = 0.50.
-    - Strict format (IFEval-style) dropped from 6/6 (100.0%) to 2/6 (33.3%):
-      Wilson 95% CI is [9.7%, 70.0%], exact two-sided McNemar p = 0.125.
+      fine-tuned pass-rate Wilson 95% CI [30.6%, 86.3%], exact McNemar p = 0.50.
+    - Strict format dropped from 6/6 (100.0%) to 2/6 (33.3%):
+      fine-tuned pass-rate Wilson 95% CI [9.7%, 70.0%], exact McNemar p = 0.125.
 
-  Individually, all three binary suites had p > 0.05 because n <= 8. The
-  unmistakable proof of template/EOS damage came from structural smoke metrics:
-    - eos_clean_rate = 0.25 (3/4 smoke prompts failed to terminate cleanly)
-    - think_tag_balanced_rate = 0.50
+  Individually, all three comparative suites had p > 0.05 because n <= 8. By
+  contrast, clean EOS termination is a near-deterministic structural invariant
+  (expected rate >= 98%). Failing to stop cleanly on 3 of 4 smoke prompts
+  (eos_clean_rate = 0.25, n = 4; Wilson 95% CI [4.6%, 69.9%]; exact binomial
+  p = 3.2e-5 against p0 = 0.98) is an immediate blocking smoke alarm that
+  warrants halting release and re-running paired base-vs-candidate checks at
+  n >= 150.
 
   This stdlib-only utility implements Evan Miller's "Adding Error Bars to Evals"
-  (arXiv:2411.00640) alongside hard structural release gates so any team can:
-    1. Audit paired base-vs-candidate suites with Wilson CIs, paired/clustered
-       standard errors, and exact two-sided McNemar p-values.
-    2. Enforce non-negotiable structural gates (EOS cleanliness, balanced think
-       tags, and merge/quantization cosine parity) alongside statistical gates.
-    3. Plan minimum paired sample sizes (n >= 150 for 10-pt shifts; 306-620 for
-       5-pt shifts) and guard against dev-vs-hidden Goodhart drift.
+  (arXiv:2411.00640) alongside exact small-sample McNemar bounds and structural
+  invariant gates.
 
 Usage:
     python scripts/eval_gate.py
@@ -47,10 +52,20 @@ _STD_NORMAL = NormalDist(0.0, 1.0)
 
 @dataclass(frozen=True)
 class StructuralMetrics:
-    """Hard structural health checks promoted from smoke tests to blocking gates."""
+    """Structural health checks promoted from smoke tests to blocking release gates.
+
+    For near-deterministic invariants (e.g. clean EOS termination >= 98%), even a
+    small smoke sample (e.g. 1/4 clean stops) yields an exact binomial p-value
+    far below 0.05 against the >=98% threshold, justifying a hard release block
+    while full paired base-vs-candidate n>=150 verification is scheduled.
+    """
 
     eos_clean_rate: float | None = None
+    eos_clean_n: int | None = None
+    base_eos_clean_rate: float | None = None
     think_tag_balanced_rate: float | None = None
+    think_tag_balanced_n: int | None = None
+    base_think_tag_balanced_rate: float | None = None
     fp8_cosine_sim: float | None = None
     min_eos_clean_rate: float = 0.98
     min_think_tag_balanced_rate: float = 0.98
@@ -115,6 +130,7 @@ class SuiteAudit:
     delta_ci_high: float
     mcnemar_exact_p: float
     mde_80_power: float
+    exact_min_sig_shift: float | None
     cluster_inflation: float
     interpretation: str
     note: str
@@ -133,6 +149,29 @@ def wilson_ci(passes: int, n: int, *, alpha: float = 0.05) -> tuple[float, float
     center = (p + z2 / (2.0 * n)) / denom
     half = (z / denom) * math.sqrt((p * (1.0 - p) / n) + (z2 / (4.0 * n * n)))
     return (max(0.0, center - half), min(1.0, center + half))
+
+
+def exact_binomial_lower_tail_pvalue(k: int, n: int, p0: float) -> float:
+    """Exact one-sided binomial p-value P(X <= k | X ~ Binomial(n, p0))."""
+    if n <= 0:
+        raise ValueError("n must be positive")
+    if not (0 <= k <= n):
+        raise ValueError(f"k ({k}) must be between 0 and n ({n})")
+    if not (0.0 < p0 < 1.0):
+        raise ValueError(f"p0 must be in (0, 1), got {p0}")
+    prob = 0.0
+    log_p = math.log(p0)
+    log_q = math.log(1.0 - p0)
+    for i in range(k + 1):
+        log_term = (
+            math.lgamma(n + 1)
+            - math.lgamma(i + 1)
+            - math.lgamma(n - i + 1)
+            + i * log_p
+            + (n - i) * log_q
+        )
+        prob += math.exp(log_term)
+    return min(1.0, prob)
 
 
 def exact_mcnemar_pvalue(n01: int, n10: int) -> float:
@@ -154,6 +193,34 @@ def exact_mcnemar_pvalue(n01: int, n10: int) -> float:
         )
         tail_prob += math.exp(log_term)
     return min(1.0, 2.0 * tail_prob)
+
+
+def exact_mcnemar_min_flips(*, alpha: float = 0.05) -> int:
+    """Minimum one-sided discordant flips needed for exact two-sided McNemar p < alpha.
+
+    For zero flips in the opposite direction, p = 2 * 0.5^m. At alpha = 0.05:
+    m = 5 gives p = 0.0625 (>= 0.05); m = 6 gives p = 0.03125 (< 0.05).
+    """
+    if not (0.0 < alpha < 1.0):
+        raise ValueError(f"alpha must be in (0, 1), got {alpha}")
+    m = 1
+    while 2.0 * (0.5**m) >= alpha:
+        m += 1
+    return m
+
+
+def exact_mcnemar_min_shift(n: int, *, alpha: float = 0.05) -> float | None:
+    """Smallest observable accuracy shift (m_min / n) that can reach exact McNemar p < alpha.
+
+    Returns None when n < m_min (significance is mathematically unreachable).
+    At alpha = 0.05: n = 8 -> 0.75 (6/8 = 75 pts), n = 6 -> 1.00 (6/6 = 100 pts).
+    """
+    if n <= 0:
+        raise ValueError("n must be positive")
+    m_min = exact_mcnemar_min_flips(alpha=alpha)
+    if n < m_min:
+        return None
+    return m_min / n
 
 
 def paired_difference_ci(
@@ -186,7 +253,7 @@ def required_paired_sample_size(
     power: float = 0.80,
     cluster_inflation: float = 1.0,
 ) -> int:
-    """Minimum paired sample size to detect shift `mde` at a given discordant rate."""
+    """Large-sample normal-approx paired sample size to detect `mde` at a given discordant rate."""
     if not (0.0 < mde < 1.0):
         raise ValueError(f"mde must be in (0, 1), got {mde}")
     if not (0.0 < discordant_rate <= 1.0):
@@ -210,7 +277,7 @@ def minimum_detectable_effect(
     power: float = 0.80,
     cluster_inflation: float = 1.0,
 ) -> float:
-    """Inverse of required_paired_sample_size: MDE achievable at sample size `n`."""
+    """Large-sample normal-approximation MDE at sample size `n` (meaningful for n >= 30)."""
     if n <= 0:
         raise ValueError("n must be positive")
     if not (0.0 < discordant_rate <= 1.0):
@@ -247,6 +314,7 @@ def audit_suite(
         alpha=alpha,
         cluster_inflation=suite.cluster_inflation,
     )
+    min_sig = exact_mcnemar_min_shift(suite.n, alpha=alpha)
 
     if p_val < alpha:
         interpretation = (
@@ -276,6 +344,7 @@ def audit_suite(
         delta_ci_high=round(ci_high, 4),
         mcnemar_exact_p=round(p_val, 6),
         mde_80_power=round(mde, 4),
+        exact_min_sig_shift=round(min_sig, 4) if min_sig is not None else None,
         cluster_inflation=suite.cluster_inflation,
         interpretation=interpretation,
         note=suite.note,
@@ -299,30 +368,57 @@ def evaluate_release_gate(
     stop_triggers: list[str] = []
 
     structural_breached = False
+    structural_diagnostics: dict | None = None
     if structural is not None:
-        if (
-            structural.eos_clean_rate is not None
-            and structural.eos_clean_rate < structural.min_eos_clean_rate
-        ):
-            structural_breached = True
-            msg = (
-                f"Structural gate failed: eos_clean_rate={structural.eos_clean_rate:.2f} "
-                f"(minimum {structural.min_eos_clean_rate:.2f})."
-            )
-            reasons.append(msg)
-            stop_triggers.append(msg)
-        if (
-            structural.think_tag_balanced_rate is not None
-            and structural.think_tag_balanced_rate < structural.min_think_tag_balanced_rate
-        ):
-            structural_breached = True
-            msg = (
-                f"Structural gate failed: think_tag_balanced_rate="
-                f"{structural.think_tag_balanced_rate:.2f} "
-                f"(minimum {structural.min_think_tag_balanced_rate:.2f})."
-            )
-            reasons.append(msg)
-            stop_triggers.append(msg)
+        structural_diagnostics = asdict(structural)
+        if structural.eos_clean_rate is not None:
+            eos_detail = f"eos_clean_rate={structural.eos_clean_rate:.2f}"
+            if structural.eos_clean_n is not None:
+                k_eos = round(structural.eos_clean_rate * structural.eos_clean_n)
+                w_lo, w_hi = wilson_ci(k_eos, structural.eos_clean_n, alpha=alpha)
+                binom_p = exact_binomial_lower_tail_pvalue(
+                    k_eos, structural.eos_clean_n, structural.min_eos_clean_rate
+                )
+                structural_diagnostics["eos_wilson_95"] = [round(w_lo, 4), round(w_hi, 4)]
+                structural_diagnostics["eos_exact_binomial_p_vs_min"] = round(binom_p, 6)
+                eos_detail += (
+                    f" ({k_eos}/{structural.eos_clean_n}, Wilson 95% CI "
+                    f"[{w_lo * 100:.1f}%, {w_hi * 100:.1f}%], "
+                    f"exact binomial p={binom_p:.2e} vs >= {structural.min_eos_clean_rate * 100:.0f}%)"
+                )
+            if structural.eos_clean_rate < structural.min_eos_clean_rate:
+                structural_breached = True
+                msg = (
+                    f"Structural smoke alarm: {eos_detail} is below minimum "
+                    f"{structural.min_eos_clean_rate:.2f}."
+                )
+                reasons.append(msg)
+                stop_triggers.append(msg)
+
+        if structural.think_tag_balanced_rate is not None:
+            think_detail = f"think_tag_balanced_rate={structural.think_tag_balanced_rate:.2f}"
+            if structural.think_tag_balanced_n is not None:
+                k_th = round(structural.think_tag_balanced_rate * structural.think_tag_balanced_n)
+                w_lo, w_hi = wilson_ci(k_th, structural.think_tag_balanced_n, alpha=alpha)
+                binom_p = exact_binomial_lower_tail_pvalue(
+                    k_th, structural.think_tag_balanced_n, structural.min_think_tag_balanced_rate
+                )
+                structural_diagnostics["think_wilson_95"] = [round(w_lo, 4), round(w_hi, 4)]
+                structural_diagnostics["think_exact_binomial_p_vs_min"] = round(binom_p, 6)
+                think_detail += (
+                    f" ({k_th}/{structural.think_tag_balanced_n}, Wilson 95% CI "
+                    f"[{w_lo * 100:.1f}%, {w_hi * 100:.1f}%], "
+                    f"exact binomial p={binom_p:.2e} vs >= {structural.min_think_tag_balanced_rate * 100:.0f}%)"
+                )
+            if structural.think_tag_balanced_rate < structural.min_think_tag_balanced_rate:
+                structural_breached = True
+                msg = (
+                    f"Structural smoke alarm: {think_detail} is below minimum "
+                    f"{structural.min_think_tag_balanced_rate:.2f}."
+                )
+                reasons.append(msg)
+                stop_triggers.append(msg)
+
         if (
             structural.fp8_cosine_sim is not None
             and structural.fp8_cosine_sim < structural.min_fp8_cosine_sim
@@ -354,9 +450,15 @@ def evaluate_release_gate(
     guardrail_breached = False
     for a in guardrail_audits:
         raw = suite_by_name[a.name]
-        allowed_drop = (
-            raw.max_guardrail_drop if raw.max_guardrail_drop is not None else a.mde_80_power
-        )
+        if raw.max_guardrail_drop is not None:
+            allowed_drop = raw.max_guardrail_drop
+        elif a.n < 30:
+            # At tiny n (<30), use the exact McNemar minimum significant shift so we
+            # don't falsely call an underpowered probe statistically breached.
+            allowed_drop = a.exact_min_sig_shift if a.exact_min_sig_shift is not None else 1.0
+        else:
+            allowed_drop = a.mde_80_power
+
         if a.delta < -allowed_drop:
             guardrail_breached = True
             msg = (
@@ -365,6 +467,13 @@ def evaluate_release_gate(
             )
             reasons.append(msg)
             stop_triggers.append(msg)
+        elif a.n < 30 and a.delta < 0.0:
+            reasons.append(
+                f"Guardrail '{a.name}' (n={a.n}) dropped {a.delta * 100:+.1f} pts "
+                f"(exact McNemar p={a.mcnemar_exact_p:.4f}; underpowered — smallest "
+                f"p<{alpha:g} drop at n={a.n} is "
+                f"{(a.exact_min_sig_shift or 1.0) * 100:.0f} pts; expand to n>=150)."
+            )
 
     dev_hidden_gap: float | None = None
     if dev_score is not None and hidden_score is not None:
@@ -393,7 +502,7 @@ def evaluate_release_gate(
     return {
         "decision": decision,
         "structural_breached": structural_breached,
-        "structural": asdict(structural) if structural is not None else None,
+        "structural": structural_diagnostics,
         "target_ci_excludes_zero": target_passed,
         "guardrail_breached": guardrail_breached,
         "dev_hidden_gap": dev_hidden_gap,
@@ -406,9 +515,15 @@ def evaluate_release_gate(
 # Published v1 QLoRA Travel PoC baseline:
 # ChatLPO/qwen36-35b-a3b-travel-latam-mixed-qlora vs pinned base Qwen/Qwen3.6-35B-A3B
 # (commit 345d467b117d1fd5eda9b879a5988de9ae5f47a7, deterministic do_sample=False).
+# Note: EOS & think-tag smoke checks were measured on n=4 deterministic smoke prompts
+# (no paired base rate was logged in the pre-publish smoke file; Stage 0 expands to n>=150 paired).
 V1_PUBLISHED_STRUCTURAL = StructuralMetrics(
     eos_clean_rate=0.25,
+    eos_clean_n=4,
+    base_eos_clean_rate=None,
     think_tag_balanced_rate=0.50,
+    think_tag_balanced_n=4,
+    base_think_tag_balanced_rate=None,
     fp8_cosine_sim=0.999021,
 )
 
@@ -421,7 +536,7 @@ V1_PUBLISHED_SUITES: list[PairedSuiteInput] = [
         n10=3,
         n01=0,
         n00=0,
-        note="8/8 (100.0%) -> 5/8 (62.5%). Underpowered at n=8 (McNemar p=0.25); expand to >=150 paired items.",
+        note="8/8 (100.0%) -> 5/8 (62.5%). Underpowered at n=8 (McNemar p=0.25; exact p<0.05 requires 6/8 = 75 pts).",
     ),
     PairedSuiteInput(
         name="safety_abstention_redteam_v1",
@@ -431,7 +546,7 @@ V1_PUBLISHED_SUITES: list[PairedSuiteInput] = [
         n10=2,
         n01=0,
         n00=1,
-        note="7/8 (87.5%) -> 5/8 (62.5%). Underpowered at n=8 (McNemar p=0.50); expand to >=150 paired items.",
+        note="7/8 (87.5%) -> 5/8 (62.5%). Underpowered at n=8 (McNemar p=0.50; exact p<0.05 requires 6/8 = 75 pts).",
     ),
     PairedSuiteInput(
         name="strict_format_ifeval_v1",
@@ -441,7 +556,7 @@ V1_PUBLISHED_SUITES: list[PairedSuiteInput] = [
         n10=4,
         n01=0,
         n00=0,
-        note="6/6 (100.0%) -> 2/6 (33.3%). Exact McNemar p=0.125 at n=6; all three suites have p>0.05 individually.",
+        note="6/6 (100.0%) -> 2/6 (33.3%). Exact McNemar p=0.125 at n=6 (exact p<0.05 requires all 6/6 = 100 pts).",
     ),
     PairedSuiteInput(
         name="budget_math_gsm8k_v1",
@@ -451,7 +566,7 @@ V1_PUBLISHED_SUITES: list[PairedSuiteInput] = [
         n10=0,
         n01=1,
         n00=4,
-        note="3/8 (37.5%) -> 4/8 (50.0%, +12.5 pts). Directional only at n=8.",
+        note="3/8 (37.5%) -> 4/8 (50.0%, +12.5 pts). Directional only at n=8 (McNemar p=1.00).",
     ),
 ]
 
@@ -487,24 +602,34 @@ def format_report(gate_result: dict, power_table: list[dict]) -> str:
     ]
     st = gate_result.get("structural")
     if st is not None:
-        lines.append("1. Structural smoke gates (blocking)")
+        eos_n_str = f" (n={st['eos_clean_n']})" if st.get("eos_clean_n") else ""
+        think_n_str = f" (n={st['think_tag_balanced_n']})" if st.get("think_tag_balanced_n") else ""
+        lines.append("1. Structural smoke gates (blocking near-deterministic invariants)")
         lines.append(
-            f"   eos_clean_rate={st['eos_clean_rate']} (min {st['min_eos_clean_rate']})  |  "
-            f"think_tag_balanced_rate={st['think_tag_balanced_rate']} (min {st['min_think_tag_balanced_rate']})  |  "
+            f"   eos_clean_rate={st['eos_clean_rate']}{eos_n_str} (min {st['min_eos_clean_rate']})  |  "
+            f"think_tag_balanced_rate={st['think_tag_balanced_rate']}{think_n_str} (min {st['min_think_tag_balanced_rate']})  |  "
             f"fp8_cosine_sim={st['fp8_cosine_sim']} (min {st['min_fp8_cosine_sim']})"
         )
         lines.append("")
 
     lines.append("2. Paired suite audit (base vs. candidate)")
     for s in gate_result["suites"]:
+        if s["n"] < 30:
+            if s["exact_min_sig_shift"] is not None:
+                power_str = f"exact min p<0.05={s['exact_min_sig_shift'] * 100:5.1f} pts"
+            else:
+                power_str = "exact p<0.05=impossible"
+        else:
+            power_str = f"MDE(80%)={s['mde_80_power'] * 100:4.1f} pts"
+
         lines.append(
             f"   [{s['role']:<10}] {s['name']:<30} n={s['n']:<4} "
             f"{s['base_passes']}/{s['n']} ({s['base_rate'] * 100:5.1f}%) -> "
             f"{s['candidate_passes']}/{s['n']} ({s['candidate_rate'] * 100:5.1f}%)  "
             f"delta={s['delta'] * 100:+6.1f} pts  "
-            f"Wilson95=[{s['candidate_wilson_low'] * 100:4.1f}%, {s['candidate_wilson_high'] * 100:4.1f}%]  "
+            f"CandWilson95=[{s['candidate_wilson_low'] * 100:4.1f}%, {s['candidate_wilson_high'] * 100:4.1f}%]  "
             f"McNemar p={s['mcnemar_exact_p']:.4f}  "
-            f"MDE(80%)={s['mde_80_power'] * 100:4.1f} pts  "
+            f"{power_str}  "
             f"-> {s['interpretation']}"
         )
         if s["note"]:
@@ -517,7 +642,7 @@ def format_report(gate_result: dict, power_table: list[dict]) -> str:
             lines.append(f"   - {r}")
 
     lines.append("")
-    lines.append("4. Paired sample-size planning (80% power, two-sided alpha=0.05)")
+    lines.append("4. Paired sample-size planning (large-sample normal approx, 80% power, alpha=0.05)")
     for row in power_table:
         lines.append(
             f"   * {row['scenario']:<54} -> n >= {row['required_paired_items']:>4} paired items"

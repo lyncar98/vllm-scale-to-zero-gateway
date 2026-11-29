@@ -133,14 +133,18 @@ share, stratum coverage, duplication, DPO length/diversity balance, license
 hygiene, and 13-gram contamination before training starts.
 
 **Promote structural smoke checks (`eos_clean_rate >= 0.98`) to blocking gates alongside `n >= 150` paired evals.**
-On our v1 PoC, all three small regression suites (`n=8` tool schema `p = 0.25`,
-`n=8` safety `p = 0.50`, `n=6` strict format `p = 0.125`) had `p > 0.05`
-individually because they were underpowered; the unmistakable proof of template
-damage was `eos_clean_rate = 0.25` and `think_tag_balanced_rate = 0.50`.
-[`scripts/eval_gate.py`](../scripts/eval_gate.py) enforces blocking structural
-gates alongside paired/clustered SEs, Wilson 95% CIs, exact McNemar p-values,
-sample-size planning (`n >= 150` for 10-pt shifts), and a dev-vs-hidden Goodhart
-monitor (`<= 5` pts).
+On our v1 PoC, all three small comparative regression suites (`n=8` tool schema
+`p = 0.25`, `n=8` safety `p = 0.50`, `n=6` strict format `p = 0.125`) had
+`p > 0.05` individually — for an exact two-sided McNemar test at `alpha = 0.05`,
+reaching `p < 0.05` requires at least 6 one-sided flips (a 75-pt drop at `n=8`,
+or a 100-pt drop at `n=6`). By contrast, clean EOS termination is a near-100%
+structural invariant, so `eos_clean_rate = 0.25` (1/4 smoke prompts; exact
+binomial `p = 3.2e-5` against `>= 98%`) triggered an immediate release block
+while Stage 0 expands paired base-vs-candidate EOS and guardrail suites to
+`n >= 150`. [`scripts/eval_gate.py`](../scripts/eval_gate.py) enforces blocking
+structural invariant checks alongside exact small-sample McNemar bounds, paired
+and clustered SEs, Wilson 95% CIs, sample-size planning (`n >= 150` for 10-pt
+shifts), and a dev-vs-hidden Goodhart monitor (`<= 5` pts).
 
 **Serve immutable merged FP8 checkpoints baked into container images; align parser flags and benchmark CUDA graphs.**
 Merging into pinned BF16 at a dev-tuned `λ` before dynamic `[128, 128]` FP8
