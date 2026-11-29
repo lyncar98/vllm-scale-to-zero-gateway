@@ -30,7 +30,8 @@ caller ──▶ [internal NLB] ──▶ inference gateway ──▶ vLLM model
      (at `n=8`, reaching `p < 0.05` requires 6/8 = 75 pts; at `n=6`, all 6/6 =
      100 pts), Wilson 95% CIs, paired/clustered SEs, sample-size planning
      (`n >= 150` paired items for a 10-pt shift at 20% discordance; `306–621`
-     for 5-pt shifts), and a `<= 5`-pt dev-vs-hidden Goodhart monitor.
+     for 5-pt shifts), and a CI-gated dev-vs-hidden Goodhart monitor (requiring
+     both `gap > 5 pts` and its 95% CI excluding zero, or `> 10 pts` unweighted).
    - Ships with the post-mortem audit of our v1 Travel PoC
      ([`ChatLPO/qwen36-35b-a3b-travel-latam-mixed-qlora`](https://huggingface.co/ChatLPO/qwen36-35b-a3b-travel-latam-mixed-qlora)):
      all three small comparative regression suites (`n=8`, `n=8`, `n=6`) had

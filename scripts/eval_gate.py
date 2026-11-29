@@ -357,7 +357,10 @@ def evaluate_release_gate(
     structural: StructuralMetrics | None = None,
     dev_score: float | None = None,
     hidden_score: float | None = None,
+    dev_n: int | None = None,
+    hidden_n: int | None = None,
     max_dev_hidden_gap: float = 0.05,
+    unpaired_gap_fallback_threshold: float = 0.10,
     consecutive_null_iterations: int = 0,
     max_consecutive_null_iterations: int = 2,
     alpha: float = 0.05,
@@ -476,13 +479,37 @@ def evaluate_release_gate(
             )
 
     dev_hidden_gap: float | None = None
+    dev_hidden_gap_ci: list[float] | None = None
     if dev_score is not None and hidden_score is not None:
         dev_hidden_gap = round(dev_score - hidden_score, 4)
-        if dev_hidden_gap > max_dev_hidden_gap:
+        if dev_n is not None and hidden_n is not None:
+            if dev_n <= 0 or hidden_n <= 0:
+                raise ValueError("dev_n and hidden_n must be positive when provided")
+            se_gap = math.sqrt(
+                (dev_score * (1.0 - dev_score) / dev_n)
+                + (hidden_score * (1.0 - hidden_score) / hidden_n)
+            )
+            z = _STD_NORMAL.inv_cdf(1.0 - alpha / 2.0)
+            ci_lo = dev_hidden_gap - z * se_gap
+            ci_hi = dev_hidden_gap + z * se_gap
+            dev_hidden_gap_ci = [round(ci_lo, 4), round(ci_hi, 4)]
+            # Require BOTH practical gap > max_dev_hidden_gap AND 95% CI excluding zero
+            # so a ~5-pt gap on ~125 dev vs 300 hidden items (~5-pt SE) does not falsely alarm.
+            if dev_hidden_gap > max_dev_hidden_gap and ci_lo > 0.0:
+                msg = (
+                    f"Goodhart monitor breached: dev ({dev_score * 100:.1f}%, n={dev_n}) "
+                    f"exceeds hidden ({hidden_score * 100:.1f}%, n={hidden_n}) by "
+                    f"{dev_hidden_gap * 100:.1f} pts (95% CI "
+                    f"[{ci_lo * 100:+.1f}, {ci_hi * 100:+.1f}] pts excludes zero)."
+                )
+                reasons.append(msg)
+                stop_triggers.append(msg)
+        elif dev_hidden_gap > unpaired_gap_fallback_threshold:
             msg = (
                 f"Goodhart monitor breached: dev ({dev_score * 100:.1f}%) exceeds hidden "
                 f"({hidden_score * 100:.1f}%) by {dev_hidden_gap * 100:.1f} pts "
-                f"(limit: {max_dev_hidden_gap * 100:.1f} pts)."
+                f"(unweighted fallback limit: {unpaired_gap_fallback_threshold * 100:.1f} pts; "
+                "pass dev_n and hidden_n for CI-based gating)."
             )
             reasons.append(msg)
             stop_triggers.append(msg)
@@ -506,6 +533,7 @@ def evaluate_release_gate(
         "target_ci_excludes_zero": target_passed,
         "guardrail_breached": guardrail_breached,
         "dev_hidden_gap": dev_hidden_gap,
+        "dev_hidden_gap_ci": dev_hidden_gap_ci,
         "reasons": reasons,
         "stop_triggers": stop_triggers,
         "suites": [asdict(a) for a in audits],
@@ -660,7 +688,10 @@ def load_suites_from_json(path: Path) -> tuple[list[PairedSuiteInput], dict]:
         "structural": structural,
         "dev_score": raw.get("dev_score"),
         "hidden_score": raw.get("hidden_score"),
+        "dev_n": raw.get("dev_n"),
+        "hidden_n": raw.get("hidden_n"),
         "max_dev_hidden_gap": raw.get("max_dev_hidden_gap", 0.05),
+        "unpaired_gap_fallback_threshold": raw.get("unpaired_gap_fallback_threshold", 0.10),
         "consecutive_null_iterations": raw.get("consecutive_null_iterations", 0),
     }
     return suites, meta

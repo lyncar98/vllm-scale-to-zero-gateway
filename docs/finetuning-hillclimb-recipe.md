@@ -26,9 +26,9 @@ hours on NVIDIA RTX PRO 4500 Blackwell) and offline BF16/FP8 merge parity on a
 
 - `50,000` rows (`90.9%`) from `latam-gpt/LatamGPT-Corpus-1.0` (Open Access /
   Orange release, rev `f29566d1...` — **0% CC-BY-NC**: 52.02% Apache-2.0, 37.82%
-  CC0-1.0, 8.20% ODC-By v1.0, 1.68% CC-BY-4.0, plus ~0.28% other minor
-  permissive sub-licenses; CENIA's commercial threshold applies only to entities
-  above $1B USD revenue/capital)
+  CC0-1.0, 8.20% ODC-By v1.0, 1.68% CC-BY-4.0, remaining ~0.28% other/unlisted;
+  CENIA's commercial threshold applies only to entities above $1B USD
+  revenue/capital)
 - `5,000` rows (`9.1%`) from `osunlp/TravelPlanner` (45 unique training plans
   repeated ~111× each)
 
@@ -153,8 +153,11 @@ GRPO rewards, and gate releases.
   (`scripts/eval_gate.py --plan-mde 0.10 --discordant-rate 0.20` &rarr;
   `n >= 150`; 5-pt shifts require `306–621`), and split held-out domain evals
   into a **dev set** (100–150 items used for tuning `λ` and hyperparameters) and
-  a **hidden test set** (300+ items untouched during tuning), monitoring
-  `dev - hidden <= 5 pts` to catch Goodharting early.
+  a **hidden test set** (300+ items untouched during tuning), gating on the
+  **95% CI of the `dev − hidden` gap** (requiring both `dev − hidden > 5 pts`
+  and the gap's 95% CI excluding zero, or `> 10 pts` / ~2 SEs when sample sizes
+  are omitted, so random ~5-pt sampling noise on 125 vs. 300 items doesn't
+  falsely fire).
 
 ### Stage 1 — Rebuilt SFT mixture (`~12,000` rows, 100% official chat template)
 Drop both raw `LatamGPT-Corpus-1.0` (for alignment & license-hygiene reasons)
@@ -207,7 +210,7 @@ and `TravelPlanner` (PoC-only; zero value for domain education tasks):
 - Merge into pinned BF16 at dev-tuned `λ` &rarr; dynamic `[128, 128]` FP8 &rarr;
   verify Tier-1 parity (`fp8_cosine_sim >= 0.999`, paired `n>=150`
   `eos_clean_rate >= 0.98`, `think_tag_balanced_rate >= 0.98`) &rarr; gate with
-  `scripts/eval_gate.py` (`dev - hidden <= 5 pts`) &rarr; bake immutable image
+  `scripts/eval_gate.py` (CI-gated Goodhart monitor on `dev - hidden`) &rarr; bake immutable image
   for single-L40S vLLM serving (`recipes/qwen36-hillclimb/lambda_sweep_and_merge.md`).
 - Treat macro-reward GRPO (~1k prompts at 4:3:3 difficulty) strictly as an
   optional stretch gated on 96 GB GPU availability and remaining DPO-2 headroom.

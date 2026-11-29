@@ -144,7 +144,8 @@ while Stage 0 expands paired base-vs-candidate EOS and guardrail suites to
 `n >= 150`. [`scripts/eval_gate.py`](../scripts/eval_gate.py) enforces blocking
 structural invariant checks alongside exact small-sample McNemar bounds, paired
 and clustered SEs, Wilson 95% CIs, sample-size planning (`n >= 150` for 10-pt
-shifts), and a dev-vs-hidden Goodhart monitor (`<= 5` pts).
+shifts), and a CI-gated dev-vs-hidden Goodhart monitor (requiring `gap > 5 pts`
+with 95% CI excluding zero, or `> 10 pts` unweighted).
 
 **Serve immutable merged FP8 checkpoints baked into container images; align parser flags and benchmark CUDA graphs.**
 Merging into pinned BF16 at a dev-tuned `λ` before dynamic `[128, 128]` FP8

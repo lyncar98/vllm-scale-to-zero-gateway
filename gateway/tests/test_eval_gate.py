@@ -158,7 +158,7 @@ def test_release_gate_blocks_on_bad_eos_even_when_domain_scores_pass():
     assert gate["structural_breached"] is True
 
 
-def test_release_gate_stops_on_goodhart_gap_or_two_null_iterations():
+def test_release_gate_stops_on_goodhart_gap_ci_or_two_null_iterations():
     passing_suites = [
         eval_gate.PairedSuiteInput(
             name="domain_dev",
@@ -170,12 +170,27 @@ def test_release_gate_stops_on_goodhart_gap_or_two_null_iterations():
             n00=50,
         ),
     ]
+    # A 6-pt gap at n_dev=125 vs n_hidden=300 has SE ~4.7 pts (95% CI includes 0) -> no false alarm.
+    noisy_gap = eval_gate.evaluate_release_gate(
+        passing_suites,
+        dev_score=0.76,
+        hidden_score=0.70,
+        dev_n=125,
+        hidden_n=300,
+    )
+    assert noisy_gap["decision"] == "ADOPT_CANDIDATE"
+    assert noisy_gap["dev_hidden_gap_ci"][0] < 0.0
+
+    # A 12-pt gap at n_dev=125 vs n_hidden=300 excludes 0 -> triggers Goodhart stop.
     goodhart = eval_gate.evaluate_release_gate(
         passing_suites,
-        dev_score=0.80,
-        hidden_score=0.72,
+        dev_score=0.82,
+        hidden_score=0.70,
+        dev_n=125,
+        hidden_n=300,
     )
     assert goodhart["decision"] == "STOP_AND_RETHINK_RECIPE"
+    assert goodhart["dev_hidden_gap_ci"][0] > 0.0
     assert any("Goodhart" in t for t in goodhart["stop_triggers"])
 
     stalled = eval_gate.evaluate_release_gate(

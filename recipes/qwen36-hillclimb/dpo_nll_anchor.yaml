@@ -90,7 +90,9 @@ monitoring_and_gates:
     - rewards/accuracies
   # Gate every round with `python scripts/eval_gate.py --results-file ...`
   # Require eos_clean_rate >= 0.98 (measured on >=150 paired prompts),
-  # think_tag_balanced_rate >= 0.98, and dev-vs-hidden gap <= 5 pts.
+  # think_tag_balanced_rate >= 0.98, and CI-gated dev-vs-hidden Goodhart check
+  # (fires only if dev - hidden > 5 pts AND its 95% CI excludes zero).
   min_eos_clean_rate: 0.98
   min_think_tag_balanced_rate: 0.98
   max_dev_hidden_gap: 0.05
+  require_gap_ci_excludes_zero: true
