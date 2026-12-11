@@ -108,18 +108,37 @@ def compute_usd_per_1m_output_tokens(
 
 def compute_cost_per_successful_task(
     cost_per_attempt_usd: float,
-    strict_pass_rate: float,
+    task_pass_rate: float,
 ) -> float:
-    """Compute active inference GPU cost per *successful* teacher task (`cost / pass_rate`).
+    """Compute active inference GPU cost per *successful* multi-call teacher task (`cost / task_pass_rate`).
 
-    Connects raw GPU serving throughput to the end-to-end economic metric introduced in
-    Part 3: failed attempts still consume GPU wall time without producing a usable plan.
+    IMPORTANT: `task_pass_rate` must be an *end-to-end task-level* pass rate across the
+    complete multi-call workflow (e.g., `45 / 64 = 70.31%` across all 7 calls of an annual
+    plan + 6 unit plans), NOT a single-call per-item benchmark average (`90.97%`).
     """
     if cost_per_attempt_usd < 0:
         raise ValueError("cost_per_attempt_usd must be >= 0")
-    if not (0.0 < strict_pass_rate <= 1.0):
-        raise ValueError("strict_pass_rate must be in (0, 1]")
-    return round(cost_per_attempt_usd / strict_pass_rate, 4)
+    if not (0.0 < task_pass_rate <= 1.0):
+        raise ValueError("task_pass_rate must be in (0, 1]")
+    return round(cost_per_attempt_usd / task_pass_rate, 4)
+
+
+def compute_compound_task_pass_rate(per_call_pass_rates: list[float]) -> float:
+    """Compute the naive independent-call compound pass probability `prod(p_i)` across a multi-call workflow.
+
+    Useful as an analytical reference alongside empirical end-to-end multi-call task audits:
+      - `0.9097 ** 7 = 0.5156` (if 7 calls failed independently at the mixed 90.97% per-item rate; `(282/310)**7 = 0.5155`)
+      - `0.984375 * (0.927083 ** 6) = 0.6250` (1 annual outline + 6 unit plans under independence,
+        vs. `45 / 64 = 0.7031` measured empirically when unit defects correlate by course).
+    """
+    if not per_call_pass_rates:
+        raise ValueError("per_call_pass_rates must be non-empty")
+    prod = 1.0
+    for r in per_call_pass_rates:
+        if not (0.0 < r <= 1.0):
+            raise ValueError(f"each per-call pass rate must be in (0, 1], got {r}")
+        prod *= r
+    return round(prod, 4)
 
 
 def audit_baseline_comparability(
@@ -518,12 +537,27 @@ REFERENCE_BLACKWELL_G7_2XLARGE: dict[str, Any] = {
     "chained_7call_annual_plan_prefix_cached": {
         "single_course_interactive_wall_s": 14.65,
         "single_course_gpu_cost_usd": 0.0103,
-        "heldout_310_strict_pass_rate": 0.9097,
-        "single_course_cost_per_successful_task_usd": compute_cost_per_successful_task(0.0103, 0.9097),
+        "empirical_64task_448call_usable_pass_rate": 0.7031,
+        "empirical_64task_isolated_mean_wall_s": 13.05,
+        "empirical_64task_isolated_p50_wall_s": 10.25,
+        "empirical_64task_isolated_raw_gpu_cost_usd": 0.0091,
+        "empirical_64task_isolated_cost_per_usable_task_usd": compute_cost_per_successful_task(0.00914, 45 / 64),
+        "single_course_cost_per_successful_task_usd": compute_cost_per_successful_task(0.0103, 45 / 64),
+        "naive_independent_subsuite_7call_pass_rate": compute_compound_task_pass_rate(
+            [63 / 64] + [356 / 384] * 6
+        ),
+        "naive_independent_9097_7call_pass_rate": compute_compound_task_pass_rate([0.9097] * 7),
+        "single_course_cost_under_naive_9097_pow7_usd": compute_cost_per_successful_task(
+            0.0103, compute_compound_task_pass_rate([0.9097] * 7)
+        ),
+        "per_item_heldout_310_pass_rate_not_task_level": 0.9097,
+        "per_item_misapplied_cost_usd_warning_only": compute_cost_per_successful_task(0.0103, 0.9097),
         "four_course_batch_wall_s": 28.86,
         "batch_avg_wall_s_per_course": 7.22,
         "batch_avg_gpu_cost_usd_per_course": 0.0051,
-        "batch_cost_per_successful_task_usd": compute_cost_per_successful_task(0.0051, 0.9097),
+        "batch_cost_per_successful_task_usd": compute_cost_per_successful_task(0.0051, 45 / 64),
+        "empirical_64task_batched_56_avg_wall_s": 7.97,
+        "empirical_64task_batched_56_cost_per_usable_task_usd": compute_cost_per_successful_task(0.00558, 45 / 64),
         "warm_512_aligned_prefix_cache_hit_pct": 87.6,
         "warm_512_aligned_ttft_s": 0.099,
     },
@@ -724,9 +758,17 @@ def format_reference_report(ref: dict[str, Any]) -> str:
     lines.extend(
         [
             "",
-            "2. Chained 7-call annual curriculum workflow (512-token GatedDeltaNet prefix-aligned)",
-            f"   Interactive (1 course): {ch['single_course_interactive_wall_s']:.2f}s  (${ch['single_course_gpu_cost_usd']:.4f} raw -> ${ch['cost_per_successful_teacher_task_interactive_usd']:.4f}/successful task @ {ch['strict_heldout_pass_rate'] * 100:.2f}% pass)",
-            f"   Batch (4 courses, 28x): {ch['four_course_batch_wall_s']:.2f}s total -> {ch['batch_avg_wall_s_per_course']:.2f}s/course  (${ch['batch_avg_gpu_cost_usd_per_course']:.4f} raw -> ${ch['cost_per_successful_teacher_task_batch_usd']:.4f}/successful course)",
+            "2. Chained 7-call annual curriculum workflow (512-token GatedDeltaNet prefix-aligned; n=64 end-to-end tasks = 448 live calls)",
+            (
+                f"   Interactive (1 course): {ch['single_course_interactive_wall_s']:.2f}s  (${ch['single_course_gpu_cost_usd']:.4f} raw -> "
+                f"${ch['single_course_cost_per_successful_task_usd']:.4f}/successful 7-call task @ {ch['empirical_64task_448call_usable_pass_rate'] * 100:.2f}% empirical 45/64 pass; "
+                f"${ch['empirical_64task_isolated_cost_per_usable_task_usd']:.4f} at {ch['empirical_64task_isolated_mean_wall_s']:.2f}s isolated mean; "
+                f"${ch['single_course_cost_under_naive_9097_pow7_usd']:.4f} under naive 0.9097^7={ch['naive_independent_9097_7call_pass_rate'] * 100:.2f}%)"
+            ),
+            (
+                f"   Batch (4 courses, 28x): {ch['four_course_batch_wall_s']:.2f}s total -> {ch['batch_avg_wall_s_per_course']:.2f}s/course  "
+                f"(${ch['batch_avg_gpu_cost_usd_per_course']:.4f} raw -> ${ch['batch_cost_per_successful_task_usd']:.4f}/successful 7-call course @ 70.31% task pass)"
+            ),
             f"   Warm aligned call:      {ch['warm_512_aligned_prefix_cache_hit_pct']:.1f}% prefix cache hit  |  TTFT={ch['warm_512_aligned_ttft_s'] * 1000:.0f}ms",
             "",
             "3. 40-course school onboarding projections (shared work queue: warm fleet vs. 1 warm + cold scale-out)",

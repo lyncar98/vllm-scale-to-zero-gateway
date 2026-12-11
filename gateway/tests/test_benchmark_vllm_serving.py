@@ -17,9 +17,17 @@ def test_percentile_and_unit_economics_math():
     # 1,300.5 tok/s on $2.52/hr g7.2xlarge = $0.538 / 1M output tokens
     assert bvs.compute_usd_per_1m_output_tokens(1300.5, 2.52) == 0.538
     assert bvs.compute_usd_per_1m_output_tokens(190.5, 2.52) == 3.675
-    # Part 3 North Star metric: $0.0103 / 90.97% strict pass rate = $0.0113 per successful teacher task
-    assert bvs.compute_cost_per_successful_task(0.0103, 0.9097) == 0.0113
-    assert bvs.compute_cost_per_successful_task(0.0051, 0.9097) == 0.0056
+    # End-to-end 7-call task pass rate vs single-call per-item pass rate:
+    # - Empirical 45/64 = 70.3125% across all 7 calls -> $0.0103 / (45/64) = $0.0146 ($0.0147 on 0.01034)
+    #   and $0.00914 / (45/64) = $0.0130 on the 8 isolated 7-call tasks; $0.0051 / (45/64) = $0.0073 batched
+    assert bvs.compute_cost_per_successful_task(0.0103, 45 / 64) == 0.0146
+    assert bvs.compute_cost_per_successful_task(0.00914, 45 / 64) == 0.0130
+    assert bvs.compute_cost_per_successful_task(0.0051, 45 / 64) == 0.0073
+    # - Naive independent 7-call product: 0.9097^7 = 51.56% ((282/310)^7 = 51.55%) -> $0.0103 / 0.5156 = $0.0200
+    assert bvs.compute_compound_task_pass_rate([0.9097] * 7) == 0.5156
+    assert bvs.compute_compound_task_pass_rate([282 / 310] * 7) == 0.5155
+    assert bvs.compute_compound_task_pass_rate([63 / 64] + [356 / 384] * 6) == 0.6250
+    assert bvs.compute_cost_per_successful_task(0.0103, 0.5156) == 0.0200
 
 
 def test_summarize_latencies_suppresses_p99_below_100_samples():
@@ -133,3 +141,14 @@ def test_reference_report_cli_outputs_measured_blackwell_baseline(capsys):
     assert c32["output_tok_s"] == 1300.5
     assert c32["usd_per_1m_output_tokens"] == 0.538
     assert c32["ttft_p99_s"] is None  # n=32 < 100
+    assert doc["chained_7call_annual_plan_prefix_cached"]["empirical_64task_448call_usable_pass_rate"] == 0.7031
+
+    # Also verify plain-text report (both `--reference-report` and default zero-arg invocation)
+    rc_txt = bvs.main(["--reference-report"])
+    assert rc_txt == 0
+    txt = capsys.readouterr().out
+    assert "70.31% empirical 45/64 pass" in txt
+
+    rc_noarg = bvs.main([])
+    assert rc_noarg == 0
+    assert "Blackwell Single-GPU vLLM Serving Reference" in capsys.readouterr().out
