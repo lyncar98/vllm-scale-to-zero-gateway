@@ -147,7 +147,7 @@ def test_reference_report_cli_outputs_measured_blackwell_baseline(capsys):
     rc_txt = bvs.main(["--reference-report"])
     assert rc_txt == 0
     txt = capsys.readouterr().out
-    assert "70.31% empirical 45/64 pass" in txt
+    assert "marginal GPU cost/successful 7-call task @ 70.31%" in txt
 
     rc_noarg = bvs.main([])
     assert rc_noarg == 0

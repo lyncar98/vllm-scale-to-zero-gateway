@@ -110,7 +110,12 @@ def compute_cost_per_successful_task(
     cost_per_attempt_usd: float,
     task_pass_rate: float,
 ) -> float:
-    """Compute active inference GPU cost per *successful* multi-call teacher task (`cost / task_pass_rate`).
+    """Compute *marginal* active GPU cost per successful multi-call teacher task (`cost / task_pass_rate`).
+
+    Note on Part 3 reconciliation: Part 3 defined *total* cost per successful teacher task as
+    total inference-delivery spend (including idle baseline pod floor, e.g. `$60.48/day` for
+    1 always-warm `$2.52/hr` `g7.2xlarge`) divided by successful unique teacher tasks. This
+    helper returns the *marginal* active GPU compute component (including failed/retried runs).
 
     IMPORTANT: `task_pass_rate` must be an *end-to-end task-level* pass rate across the
     complete multi-call workflow (e.g., `45 / 64 = 70.31%` across all 7 calls of an annual
@@ -758,18 +763,18 @@ def format_reference_report(ref: dict[str, Any]) -> str:
     lines.extend(
         [
             "",
-            "2. Chained 7-call annual curriculum workflow (512-token GatedDeltaNet prefix-aligned; n=64 end-to-end tasks = 448 live calls)",
+            "2. Chained 7-call annual curriculum workflow (512-token GatedDeltaNet prefix-aligned; n=64 tasks = 16 courses x 4 variants = 448 calls)",
             (
-                f"   Interactive (1 course): {ch['single_course_interactive_wall_s']:.2f}s  (${ch['single_course_gpu_cost_usd']:.4f} raw -> "
-                f"${ch['single_course_cost_per_successful_task_usd']:.4f}/successful 7-call task @ {ch['empirical_64task_448call_usable_pass_rate'] * 100:.2f}% empirical 45/64 pass; "
-                f"${ch['empirical_64task_isolated_cost_per_usable_task_usd']:.4f} at {ch['empirical_64task_isolated_mean_wall_s']:.2f}s isolated mean; "
-                f"${ch['single_course_cost_under_naive_9097_pow7_usd']:.4f} under naive 0.9097^7={ch['naive_independent_9097_7call_pass_rate'] * 100:.2f}%)"
+                f"   Interactive (n=64 sweep): {ch['empirical_64task_isolated_mean_wall_s']:.2f}s mean  (${ch['empirical_64task_isolated_raw_gpu_cost_usd']:.4f} raw -> "
+                f"${ch['empirical_64task_isolated_cost_per_usable_task_usd']:.4f} marginal GPU cost/successful 7-call task @ {ch['empirical_64task_448call_usable_pass_rate'] * 100:.2f}% [45/64, 5/16 courses 4/4, cluster 95% CI 56.4%-84.3%]; "
+                f"excludes $60.48/day warm-pod fixed floor)"
             ),
             (
-                f"   Batch (4 courses, 28x): {ch['four_course_batch_wall_s']:.2f}s total -> {ch['batch_avg_wall_s_per_course']:.2f}s/course  "
-                f"(${ch['batch_avg_gpu_cost_usd_per_course']:.4f} raw -> ${ch['batch_cost_per_successful_task_usd']:.4f}/successful 7-call course @ 70.31% task pass)"
+                f"   Batch (4-course waves):   {ch['empirical_64task_batched_56_avg_wall_s']:.2f}s/course  "
+                f"($0.0056 raw -> ${ch['empirical_64task_batched_56_cost_per_usable_task_usd']:.4f} marginal GPU cost/successful 7-call course; "
+                f"prefix-cache probe: {ch['four_course_batch_wall_s']:.2f}s / 4 = {ch['batch_avg_wall_s_per_course']:.2f}s/course)"
             ),
-            f"   Warm aligned call:      {ch['warm_512_aligned_prefix_cache_hit_pct']:.1f}% prefix cache hit  |  TTFT={ch['warm_512_aligned_ttft_s'] * 1000:.0f}ms",
+            f"   Warm aligned call:        {ch['warm_512_aligned_prefix_cache_hit_pct']:.1f}% prefix cache hit  |  TTFT={ch['warm_512_aligned_ttft_s'] * 1000:.0f}ms  |  445/448 (99.33%) calls clean EOS",
             "",
             "3. 40-course school onboarding projections (shared work queue: warm fleet vs. 1 warm + cold scale-out)",
         ]
