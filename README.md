@@ -16,11 +16,13 @@ This is a working reference extracted from a real curriculum-intelligence platfo
 > **Logical boundary (`v0.4.0`):** This repository owns **self-hosted serving, scale-to-zero EKS/Karpenter/KEDA infrastructure, hybrid KV/prefix-cache sizing, and OpenAI-compatible serving benchmarks**.
 > Post-training dataset auditing (`mix_audit.py`), QLoRA/DPO recipes, NVIDIA ModelOpt `NVFP4` quantization, and paired statistical release gates (`eval_gate.py`) now live in their own dedicated repository: **[`lyncar98/hybrid-moe-posttraining`](https://github.com/lyncar98/hybrid-moe-posttraining)**.
 
-**Companion series:**
+**Companion series & related AWS infrastructure writing:**
 1. [“Plan My Whole Year”: The Request That Made Us Build Our Own Model](https://medium.com/@lyndon.carlson/plan-my-whole-year-the-request-that-made-us-build-our-own-model-18d82c57751a)
-2. [Before Our First Token: Building Inference That's Safe to Turn On](https://medium.com/@lyndon.carlson/before-our-first-token-building-inference-thats-safe-to-turn-on-dfa3d7df6a40)
-3. *The Agent Is the Workload: Sizing Qwen3.6 for Real Agent Tasks*
-4. *We fine-tuned a 35B model and it forgot how to stop talking*
+2. [Before Our First Token: Building Inference That’s Safe to Turn On](https://medium.com/@lyndon.carlson/before-our-first-token-building-inference-thats-safe-to-turn-on-dfa3d7df6a40)
+3. [The Agent Is the Workload: Sizing Qwen3.6 for Real Agent Tasks](https://medium.com/@lyndon.carlson/the-agent-is-the-workload-sizing-qwen3-6-for-real-agent-tasks-93b70093c886)
+4. [We fine-tuned a 35B model and it forgot how to stop talking](https://medium.com/@lyndon.carlson/we-fine-tuned-a-35b-model-and-it-forgot-how-to-stop-talking-990a0e2edcc4)
+5. [Part 5: Stopping on a Dime, Refusing Fake Laws, and Running in 4-Bit on One $2.52/hr Blackwell GPU](https://github.com/lyncar98/hybrid-moe-posttraining/blob/main/docs/part5-blackwell-nvfp4-curriculum-engine.md)
+- *AWS foundation & FinOps prequel:* [Migrate First, Optimize Second: How Our AWS Migration Paid Off Early](https://medium.com/@lyndon.carlson/migrate-first-optimize-second-how-our-aws-migration-paid-off-early-63403bc57c4d)
 
 ```text
 caller ──▶ [internal NLB] ──▶ inference gateway ──▶ vLLM model server (Blackwell NVFP4 or L40S FP8)
