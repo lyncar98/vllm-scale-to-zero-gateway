@@ -17,6 +17,9 @@ def test_percentile_and_unit_economics_math():
     # 1,300.5 tok/s on $2.52/hr g7.2xlarge = $0.538 / 1M output tokens
     assert bvs.compute_usd_per_1m_output_tokens(1300.5, 2.52) == 0.538
     assert bvs.compute_usd_per_1m_output_tokens(190.5, 2.52) == 3.675
+    # Part 3 North Star metric: $0.0103 / 90.97% strict pass rate = $0.0113 per successful teacher task
+    assert bvs.compute_cost_per_successful_task(0.0103, 0.9097) == 0.0113
+    assert bvs.compute_cost_per_successful_task(0.0051, 0.9097) == 0.0056
 
 
 def test_summarize_latencies_suppresses_p99_below_100_samples():
@@ -78,17 +81,39 @@ def test_baseline_comparability_flags_cross_checkpoint_and_halved_output_length(
     assert any("output_length_mismatch" in c for c in c64_audit["confounders"])
 
 
-def test_fleet_batch_wall_time_accounts_for_wave_floor_unpinned_penalty_and_193s_cold_boot():
+def test_fleet_batch_wall_time_models_shared_queue_warm_pod_drain_during_cold_boot():
     assert bvs.POD_COLD_BOOT_WARM_NODE_S == 193.0
 
-    # 40 courses across 16 replicas -> ceil(40/16) = 3 courses on busiest pod (> 18s naive linear!)
+    # 1 warm pod baseline: 40 courses = 10 x 4-course waves = 288.6s
+    one_pod = bvs.estimate_fleet_batch_wall_time(
+        courses=40, replicas=1, sticky_prefix_routing=True, baseline_warm_replicas=1
+    )
+    assert one_pod["warm_fleet_wall_s"] == 288.6
+    assert one_pod["karpenter_scale_from_zero_wall_s"] == 288.6
+
+    # 40 courses across 16 replicas (1 already warm + 15 cold):
+    # - Warm fleet: ceil(40/16) = 3 courses on busiest pod -> 24.1s (> 18s naive linear)
+    # - Warm EC2 / cold pod (193s): warm pod 1 drains 7 four-course waves (28 courses, wave #7 ends 202.0s),
+    #   leaving 12 courses for 15 newly ready pods at t=193s (1 course/pod = 14.65s -> 207.7s < 288.6s!)
+    # - Karpenter from zero (283s): warm pod 1 claims its 10th wave at t=259.7s < 283s (0 unclaimed courses),
+    #   finishing at 288.6s — essentially a tie with 1 pod (reactive scale-out buys ~0s on one school batch).
     warm_sticky_16 = bvs.estimate_fleet_batch_wall_time(
         courses=40, replicas=16, sticky_prefix_routing=True, baseline_warm_replicas=1
     )
     assert warm_sticky_16["max_courses_on_busiest_replica"] == 3
     assert warm_sticky_16["warm_fleet_wall_s"] == 24.1
-    assert warm_sticky_16["warm_node_cold_pod_wall_s"] == 217.1  # 24.1s + 193.0s pod cold boot
-    assert warm_sticky_16["karpenter_scale_from_zero_wall_s"] == 307.1  # + 90.0s EC2 boot
+    assert warm_sticky_16["unclaimed_courses_at_warm_node_boot"] == 12
+    assert warm_sticky_16["warm_node_cold_pod_wall_s"] == 207.7
+    assert warm_sticky_16["warm_node_cold_pod_wall_s"] < one_pod["warm_fleet_wall_s"]
+    assert warm_sticky_16["unclaimed_courses_at_karpenter_boot"] == 0
+    assert warm_sticky_16["karpenter_scale_from_zero_wall_s"] == 288.6
+
+    # True 0-warm-replica cold start still pays full boot + warm fleet time
+    zero_warm_16 = bvs.estimate_fleet_batch_wall_time(
+        courses=40, replicas=16, sticky_prefix_routing=True, baseline_warm_replicas=0
+    )
+    assert zero_warm_16["warm_node_cold_pod_wall_s"] == 217.1
+    assert zero_warm_16["karpenter_scale_from_zero_wall_s"] == 307.1
 
     # Without sticky prefix routing, cross-pod round-robin loses intra-course KV reuse
     unpinned_16 = bvs.estimate_fleet_batch_wall_time(

@@ -11,17 +11,19 @@ sizer, and the Terraform + Kubernetes manifests to run it in production.
 [![Hugging Face Weights](https://img.shields.io/badge/%F0%9F%A4%97%20Weights-ChatLPO%2Fqwen36--chile--sft--v3--nvfp4-yellow)](https://huggingface.co/ChatLPO/qwen36-chile-sft-v3-nvfp4)
 
 This is a working reference extracted from a real curriculum-intelligence platform
-(ChatLPO / Lautum) built under the **AWS Startups Custom-Model Inference Fellowship**.
+(ChatLPO / Lautum) built under the **AWS Startups Custom-Model Inference Fellowship**,
+building on the public AWS EKS benchmarking reference
+([`aws-samples/sample-eks-inference-benchmarking-tool`](https://github.com/aws-samples/sample-eks-inference-benchmarking-tool)).
 
 > **Logical boundary (`v0.4.0`):** This repository owns **self-hosted serving, scale-to-zero EKS/Karpenter/KEDA infrastructure, hybrid KV/prefix-cache sizing, and OpenAI-compatible serving benchmarks**.
-> Post-training dataset auditing (`mix_audit.py`), QLoRA/DPO recipes, NVIDIA ModelOpt `NVFP4` quantization, and paired statistical release gates (`eval_gate.py`) now live in their own dedicated repository: **[`lyncar98/hybrid-moe-posttraining`](https://github.com/lyncar98/hybrid-moe-posttraining)**.
+> Post-training dataset auditing (`mix_audit.py`), QLoRA/DPO recipes, NVIDIA ModelOpt `NVFP4` quantization, and paired statistical release gates (`eval_gate.py`) live in their dedicated companion repository: **[`lyncar98/hybrid-moe-posttraining`](https://github.com/lyncar98/hybrid-moe-posttraining)**.
 
 **Companion series & related AWS infrastructure writing:**
 1. [“Plan My Whole Year”: The Request That Made Us Build Our Own Model](https://medium.com/@lyndon.carlson/plan-my-whole-year-the-request-that-made-us-build-our-own-model-18d82c57751a)
 2. [Before Our First Token: Building Inference That’s Safe to Turn On](https://medium.com/@lyndon.carlson/before-our-first-token-building-inference-thats-safe-to-turn-on-dfa3d7df6a40)
 3. [The Agent Is the Workload: Sizing Qwen3.6 for Real Agent Tasks](https://medium.com/@lyndon.carlson/the-agent-is-the-workload-sizing-qwen3-6-for-real-agent-tasks-93b70093c886)
 4. [We fine-tuned a 35B model and it forgot how to stop talking](https://medium.com/@lyndon.carlson/we-fine-tuned-a-35b-model-and-it-forgot-how-to-stop-talking-990a0e2edcc4)
-5. [Part 5: Stopping on a Dime, Refusing Fake Laws, and Running in 4-Bit on One $2.52/hr Blackwell GPU](https://github.com/lyncar98/hybrid-moe-posttraining/blob/main/docs/part5-blackwell-nvfp4-curriculum-engine.md)
+5. [It Stops Talking Now: Fixing a 35B Fine-Tune, and Five Ways Our Benchmarks Lied](https://github.com/lyncar98/hybrid-moe-posttraining/blob/main/docs/part5-blackwell-nvfp4-curriculum-engine.md)
 - *AWS foundation & FinOps prequel:* [Migrate First, Optimize Second: How Our AWS Migration Paid Off Early](https://medium.com/@lyndon.carlson/migrate-first-optimize-second-how-our-aws-migration-paid-off-early-63403bc57c4d)
 
 ```text
@@ -36,16 +38,17 @@ caller ──▶ [internal NLB] ──▶ inference gateway ──▶ vLLM model
 1. **Single-GPU NVIDIA Blackwell SM120 (`g7.2xlarge`, 32 GiB, `$2.52/hr`) + `vLLM v0.34.0` ModelOpt `NVFP4` profile**
    ([`k8s/model-server-blackwell-nvfp4.yaml`](k8s/model-server-blackwell-nvfp4.yaml),
    [`k8s/autoscaling/karpenter-nodepool-g7-blackwell.yaml`](k8s/autoscaling/karpenter-nodepool-g7-blackwell.yaml)):
-   - Serves [`ChatLPO/qwen36-chile-sft-v3-nvfp4`](https://huggingface.co/ChatLPO/qwen36-chile-sft-v3-nvfp4) (`21.81 GiB` `W4A16_NVFP4` MoE + `FP8` attention + `FP8` KV cache) via SM120 **Marlin** FP4 kernels (`--moe-backend marlin`) and **FlashInfer TRT-LLM XQA** attention (`--attention-backend FLASHINFER --attention-config '{"use_trtllm_attention":true}'`).
+   - Serves [`ChatLPO/qwen36-chile-sft-v3-nvfp4`](https://huggingface.co/ChatLPO/qwen36-chile-sft-v3-nvfp4) (`21.81 GiB` `W4A16_NVFP4` MoE + `FP8` attention + `FP8` KV cache) via SM120 **Marlin** FP4 kernels (`--moe-backend marlin`) and **FlashInfer TRT-LLM XQA** attention (`--attention-backend FLASHINFER --attention-config '{"use_trtllm_attention":true}'`), adapted from [`aws-samples/sample-eks-inference-benchmarking-tool`](https://github.com/aws-samples/sample-eks-inference-benchmarking-tool).
    - Replaces 35+ GiB baked container images with an `initContainer` that syncs immutable weights from S3 onto the node's `AL2023` `RAID0` local NVMe instance store in **`25.0 seconds`** (`~872 MiB/s`), paired with `FastImagePull: true`.
-   - Measured single-burst throughput on 1× `g7.2xlarge`: **`190.5 tok/s`** single-stream (`154 ms` TTFT), **`700.6 tok/s`** at `c=8` (`835 ms` median / `1.11s` max TTFT), and **`1,300.5 tok/s`** at `c=32` (**`$0.538 / 1M` output tokens**, `0` KV preemptions; `-2.7%` vs. AWS's `1,336.2 tok/s` `nvidia/Qwen3.6-35B-A3B-NVFP4` baseline, reflecting both a different ModelOpt `W4A16_NVFP4` vs. `W4A4` checkpoint and `--enable-prefix-caching` kept ON).
-   - Cold-boot accounting on `g7.2xlarge`: **`25.0s`** S3&rarr;NVMe sync + **`8.2s`** shard load + **`159.8s`** first-boot Torch Inductor / FlashInfer / 51 CUDA graph capture = **`193.0s` pod cold boot** on a running node (`+~90s` Karpenter EC2 provisioning = **`~283s`** when scaling `0` &rarr; `N`).
+   - Measured single-burst throughput on 1× `g7.2xlarge`: **`190.5 tok/s`** single-stream (`154 ms` TTFT), **`700.6 tok/s`** at `c=8` (`835 ms` median / `1.10s` max TTFT), and **`1,300.5 tok/s`** at `c=32` (**`$0.538 / 1M` output tokens**, `0` KV preemptions; `-2.7%` vs. the `1,336.2 tok/s` `nvidia/Qwen3.6-35B-A3B-NVFP4` `W4A4` baseline in `aws-samples/sample-eks-inference-benchmarking-tool`, reflecting both `W4A16_NVFP4` vs. `W4A4` kernels and `--enable-prefix-caching` kept ON).
+   - Unit economics tied back to task quality (`compute_cost_per_successful_task`): **`$0.0103`** raw GPU cost per interactive 7-call teacher request &divide; `90.97%` strict held-out pass rate = **`$0.0113` per successful teacher task** (`$0.0056` per successful 36-week course in 4-course pipelined batch).
+   - Cold-boot & shared-queue fleet accounting on `g7.2xlarge`: **`25.0s`** S3&rarr;NVMe sync + **`8.2s`** shard load + **`159.8s`** first-boot Torch Inductor / FlashInfer / 51 CUDA graph capture = **`193.0s` pod cold boot** on a running node (`+~90s` Karpenter EC2 provisioning = **`~283s`** when scaling `0` &rarr; `N`). Under a shared work queue (`estimate_fleet_batch_wall_time`), `1` always-warm baseline pod drains 36+ of 40 courses before Karpenter cold nodes come ready (`288.6s` tie vs. `288.6s` single pod; `207.7s` on warm EC2 nodes vs. `24.1s` pre-warmed 16-pod fleet) — showing reactive scale-out buys little to nothing for a single 40-course school batch.
 2. **Reconciled physical vLLM KV capacity + `512`-token Hybrid GatedDeltaNet prefix-cache checkpoint planner** ([`scripts/size_kv_cache.py`](scripts/size_kv_cache.py)):
-   - Resolves the #1 open limitation from `v0.2`/`v0.3`: reconciles modeled KV estimates against live `vLLM 0.34.0` startup logs on 32 GiB Blackwell (`187,785` physical FP8 KV cache tokens at `--gpu-memory-utilization 0.90`, `--max-num-seqs 32` — fitting `48K`, `96K`, and Qwen's `128K` context target on a single 32 GiB GPU).
+   - Resolves the #1 open limitation from `v0.2`/`v0.3`: reconciles modeled KV estimates against live `vLLM 0.34.0` startup logs on 32 GiB Blackwell (`187,785` physical FP8 KV cache tokens at `--gpu-memory-utilization 0.90`, `--max-num-seqs 32` — fitting `48K`, `96K`, and Qwen's `128K` context target on a single 32 GiB GPU, while production serving caps `--max-model-len 8192` because the 7-call curriculum fan-out keeps every prompt `<8K` tokens).
    - Adds `--prefix-tokens` (`plan_hybrid_prefix_cache_alignment`): models the **`512`-token (`4 × block_size=128`) recurrent state checkpoint boundary** across `Qwen3.6-35B-A3B`'s 30 GatedDeltaNet linear-attention layers, explaining why `< 512`-token system prompts silently get **`0.0%` prefix-cache hits** while `>= 2,048`-token aligned prefixes reach **`87.6%` cache hits and `99 ms` TTFT**.
-3. **Zero-dependency OpenAI-compatible serving benchmark & fleet-scaling CLI** ([`scripts/benchmark_vllm_serving.py`](scripts/benchmark_vllm_serving.py)):
+3. **Zero-dependency OpenAI-compatible serving benchmark & shared-queue fleet CLI** ([`scripts/benchmark_vllm_serving.py`](scripts/benchmark_vllm_serving.py)):
    - Streams concurrent SSE `/v1/chat/completions` sweeps (`c = 1, 8, 32, ...`) while enforcing **`n >= 100` sample-size discipline** (`summarize_latencies` suppresses bogus `p99` values on `n = 1..64` bursts in favor of median/max unless `--min-requests 100` is run).
-   - Includes `audit_baseline_comparability()` (catching cross-checkpoint or output-length mismatches such as `1,250` vs. `2,500` output tokens) and `estimate_fleet_batch_wall_time()` (contrasting warm sticky-routed multi-replica fleets against the `193s–283s` scale-from-zero boot floor).
+   - Includes `audit_baseline_comparability()` (catching cross-checkpoint or output-length mismatches such as `1,250` vs. `2,500` output tokens, and documenting `c=64`'s `51` peak `vllm:num_requests_waiting` reading during the `--max-num-batched-tokens 8192` chunked-prefill admission ramp before settling at `32` running / `32` waiting), `compute_cost_per_successful_task()`, and shared-queue `estimate_fleet_batch_wall_time()`.
 4. **Clean repository boundary split:**
    - Extracted post-training mixture auditing, ModelOpt NVFP4 quantization, and statistical release gates to [`lyncar98/hybrid-moe-posttraining`](https://github.com/lyncar98/hybrid-moe-posttraining) (leaving thin pointer stubs at the `v0.3` paths so published links never 404).
 
@@ -74,10 +77,10 @@ python scripts/size_kv_cache.py --model qwen3.6-35b-a3b-nvfp4 --concurrency 32 -
 python scripts/size_kv_cache.py --prefix-tokens 115    # -> 0 cacheable tokens (0.0% hit rate!)
 python scripts/size_kv_cache.py --prefix-tokens 2483   # -> 2,048 cacheable tokens (82.5%+ hit rate)
 
-# 3. Inspect measured AWS g7.2xlarge Blackwell serving & unit-economics baseline:
+# 3. Inspect measured AWS g7.2xlarge Blackwell serving, cost-per-successful-task & shared-queue fleet baseline:
 python scripts/benchmark_vllm_serving.py --reference-report
 
-# 4. Run the gateway test suite (no GPU or network needed):
+# 4. Run the gateway & benchmark unit test suites (no GPU or network needed):
 cd gateway
 python -m venv .venv && .venv/bin/pip install -e ".[dev]"
 .venv/bin/pytest -q

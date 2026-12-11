@@ -106,6 +106,22 @@ def compute_usd_per_1m_output_tokens(
     return round((usd_per_sec / output_tok_s) * 1_000_000.0, 3)
 
 
+def compute_cost_per_successful_task(
+    cost_per_attempt_usd: float,
+    strict_pass_rate: float,
+) -> float:
+    """Compute active inference GPU cost per *successful* teacher task (`cost / pass_rate`).
+
+    Connects raw GPU serving throughput to the end-to-end economic metric introduced in
+    Part 3: failed attempts still consume GPU wall time without producing a usable plan.
+    """
+    if cost_per_attempt_usd < 0:
+        raise ValueError("cost_per_attempt_usd must be >= 0")
+    if not (0.0 < strict_pass_rate <= 1.0):
+        raise ValueError("strict_pass_rate must be in (0, 1]")
+    return round(cost_per_attempt_usd / strict_pass_rate, 4)
+
+
 def audit_baseline_comparability(
     candidate: dict[str, Any],
     reference: dict[str, Any],
@@ -175,6 +191,154 @@ def audit_baseline_comparability(
     }
 
 
+def _replica_courses_wall_s(
+    n_courses: int,
+    *,
+    single_course_serial_s: float,
+    four_course_pipelined_s: float,
+    apply_unpinned_penalty: bool = False,
+    unpinned_prefill_penalty_factor: float = 1.15,
+) -> float:
+    """Wall time for a single active replica to complete `n_courses` assigned courses."""
+    if n_courses <= 0:
+        return 0.0
+    marginal_pipelined_course_s = (four_course_pipelined_s - single_course_serial_s) / 3.0
+    if n_courses == 1:
+        wall_s = single_course_serial_s
+    else:
+        full_batches, rem = divmod(n_courses, 4)
+        rem_s = (
+            0.0
+            if rem == 0
+            else single_course_serial_s + (rem - 1) * marginal_pipelined_course_s
+        )
+        wall_s = full_batches * four_course_pipelined_s + rem_s
+    if apply_unpinned_penalty:
+        wall_s *= unpinned_prefill_penalty_factor
+    return wall_s
+
+
+def _simulate_shared_queue_cold_scale_out(
+    *,
+    courses: int,
+    total_replicas: int,
+    warm_replicas: int,
+    boot_s: float,
+    single_course_serial_s: float,
+    four_course_pipelined_s: float,
+    apply_unpinned_penalty: bool,
+    unpinned_prefill_penalty_factor: float,
+) -> tuple[float, int]:
+    """Simulate a shared work queue where `warm_replicas` work continuously while cold pods boot.
+
+    During `[0, boot_s)`, each already-warm replica repeatedly pulls up to 4 courses per
+    pipelined wave (`four_course_pipelined_s`, e.g. `28.86s`). When the `total_replicas - warm_replicas`
+    newly booted pods pass readiness at `t = boot_s`, any remaining unclaimed courses in the
+    shared queue spread across available pods.
+
+    Returns `(wall_time_s, unclaimed_courses_at_boot)`.
+    """
+    if total_replicas <= warm_replicas or boot_s <= 0.0:
+        active = max(total_replicas, 1)
+        per_pod = math.ceil(courses / active)
+        return (
+            _replica_courses_wall_s(
+                per_pod,
+                single_course_serial_s=single_course_serial_s,
+                four_course_pipelined_s=four_course_pipelined_s,
+                apply_unpinned_penalty=apply_unpinned_penalty and active > 1,
+                unpinned_prefill_penalty_factor=unpinned_prefill_penalty_factor,
+            ),
+            0,
+        )
+
+    if warm_replicas <= 0:
+        per_pod = math.ceil(courses / total_replicas)
+        post_boot_s = _replica_courses_wall_s(
+            per_pod,
+            single_course_serial_s=single_course_serial_s,
+            four_course_pipelined_s=four_course_pipelined_s,
+            apply_unpinned_penalty=apply_unpinned_penalty and total_replicas > 1,
+            unpinned_prefill_penalty_factor=unpinned_prefill_penalty_factor,
+        )
+        return boot_s + post_boot_s, courses
+
+    wave_s = four_course_pipelined_s * (
+        unpinned_prefill_penalty_factor if (apply_unpinned_penalty and warm_replicas > 1) else 1.0
+    )
+    # Number of 4-course waves started strictly before `boot_s` by each warm replica:
+    # waves start at t = 0, wave_s, 2*wave_s, ..., (waves_started - 1)*wave_s < boot_s.
+    waves_started_per_warm = math.floor(boot_s / wave_s) + 1
+    remaining = courses
+    warm_finish_times: list[float] = [0.0] * warm_replicas
+
+    for w in range(waves_started_per_warm):
+        t_start = w * wave_s
+        if t_start >= boot_s or remaining <= 0:
+            break
+        for r_idx in range(warm_replicas):
+            if remaining <= 0:
+                break
+            take = min(4, remaining)
+            remaining -= take
+            dur = _replica_courses_wall_s(
+                take,
+                single_course_serial_s=single_course_serial_s,
+                four_course_pipelined_s=four_course_pipelined_s,
+                apply_unpinned_penalty=apply_unpinned_penalty and warm_replicas > 1,
+                unpinned_prefill_penalty_factor=unpinned_prefill_penalty_factor,
+            )
+            warm_finish_times[r_idx] = t_start + dur
+
+    if remaining <= 0:
+        # Already-warm replicas claimed every course before the cold pods finished booting!
+        return max(warm_finish_times), 0
+
+    # At `t = boot_s`, `cold_replicas` become free immediately at `boot_s`, while each warm
+    # replica becomes free at `max(boot_s, warm_finish_times[i])`. Assign remaining courses
+    # greedily in up-to-4-course waves or balanced chunks across the newly ready fleet.
+    cold_replicas = total_replicas - warm_replicas
+    ready_times = [boot_s] * cold_replicas + [max(boot_s, t) for t in warm_finish_times]
+    # Balanced distribution across pods ready at/near `boot_s`: prioritize newly idle pods first
+    ready_times.sort()
+    unclaimed_at_boot = remaining
+
+    # Allocate remaining courses across total_replicas to minimize max completion time:
+    # newly ready pods (at `boot_s`) take first share; only spill onto busy warm pods if needed.
+    base_share, extra = divmod(remaining, cold_replicas)
+    if base_share <= 4:
+        # Newly booted pods alone absorb `remaining` faster or equal without waiting on in-flight warm wave
+        cold_Loads = [base_share + (1 if i < extra else 0) for i in range(cold_replicas)]
+        cold_done = max(
+            boot_s
+            + _replica_courses_wall_s(
+                ld,
+                single_course_serial_s=single_course_serial_s,
+                four_course_pipelined_s=four_course_pipelined_s,
+                apply_unpinned_penalty=apply_unpinned_penalty and total_replicas > 1,
+                unpinned_prefill_penalty_factor=unpinned_prefill_penalty_factor,
+            )
+            for ld in cold_Loads
+        )
+        return max(max(warm_finish_times), cold_done), unclaimed_at_boot
+
+    # Otherwise spread remaining across all `total_replicas` from their ready timestamps
+    all_base, all_extra = divmod(remaining, total_replicas)
+    loads = [all_base + (1 if i < all_extra else 0) for i in range(total_replicas)]
+    finish_all = max(
+        ready_times[i]
+        + _replica_courses_wall_s(
+            loads[i],
+            single_course_serial_s=single_course_serial_s,
+            four_course_pipelined_s=four_course_pipelined_s,
+            apply_unpinned_penalty=apply_unpinned_penalty and total_replicas > 1,
+            unpinned_prefill_penalty_factor=unpinned_prefill_penalty_factor,
+        )
+        for i in range(total_replicas)
+    )
+    return max(max(warm_finish_times), finish_all), unclaimed_at_boot
+
+
 def estimate_fleet_batch_wall_time(
     *,
     courses: int,
@@ -187,54 +351,67 @@ def estimate_fleet_batch_wall_time(
     node_provision_s: float = KARPENTER_EC2_PROVISION_S,
     baseline_warm_replicas: int = 1,
 ) -> dict[str, Any]:
-    """Estimate multi-course batch wall time across `replicas`, separating warm vs cold-start.
+    """Estimate multi-course batch wall time across `replicas` with a shared work queue.
 
-    Why linear `courses * 7.22s / replicas` under-predicts real wall time:
+    Why linear `courses * 7.22s / replicas` mispredicts real wall time:
       1. Discrete wave & critical-path floor: even on 16 warm replicas, 40 courses assign
-         `ceil(40 / 16) = 3` courses to the busiest replica, and a single 7-call chained
-         course cannot complete faster than `single_course_serial_s` (`14.65s`: Call 1
-         annual outline must finish before Units 1..6 fan out).
+         `ceil(40 / 16) = 3` courses to the busiest replica (`24.1s`), and a single 7-call
+         chained course cannot complete faster than `single_course_serial_s` (`14.65s`).
       2. Cross-replica prefix-cache dilution: without course-sticky routing, round-robin
          load balancing scatters Calls 2..7 across pods and loses intra-course KV reuse.
-      3. Scale-from-zero boot tax: if replicas above `baseline_warm_replicas` must spin up
-         on demand, wall time adds `~193.0s` pod cold boot (`25.0s` S3->NVMe sync + `8.2s`
-         load + `159.8s` compile/CUDA graphs) plus `~90s` EC2 Karpenter node provisioning.
+      3. Shared-queue cold-boot dynamics: while extra replicas boot (`~193.0s` pod cold boot
+         on warm EC2, or `~283.0s` with Karpenter node provisioning), the `baseline_warm_replicas`
+         do NOT sit idle — 1 warm pod drains ~24–28 courses by `t=193s` (finishing 40 courses
+         around `~207.7s` on 16 pods) and claims all 40 courses by `t=259.7s < 283s` (`288.6s`,
+         a virtual tie with 1 pod — reactive scale-out from zero buys ~0s on one school batch).
     """
     if courses <= 0 or replicas <= 0:
         raise ValueError("courses and replicas must be positive")
+    if baseline_warm_replicas < 0:
+        raise ValueError("baseline_warm_replicas must be >= 0")
 
     max_courses_per_replica = math.ceil(courses / replicas)
-    # Marginal time per additional pipelined course on one replica, calibrated from
-    # measured 1-course (14.65s) and 4-course (28.86s -> 4.737s marginal/course) runs.
-    marginal_pipelined_course_s = (four_course_pipelined_s - single_course_serial_s) / 3.0
-    if max_courses_per_replica == 1:
-        warm_s = single_course_serial_s
-    else:
-        full_batches, rem = divmod(max_courses_per_replica, 4)
-        rem_s = (
-            0.0
-            if rem == 0
-            else single_course_serial_s + (rem - 1) * marginal_pipelined_course_s
-        )
-        warm_s = full_batches * four_course_pipelined_s + rem_s
+    apply_unpinned = (not sticky_prefix_routing) and replicas > 1
+    warm_s = _replica_courses_wall_s(
+        max_courses_per_replica,
+        single_course_serial_s=single_course_serial_s,
+        four_course_pipelined_s=four_course_pipelined_s,
+        apply_unpinned_penalty=apply_unpinned,
+        unpinned_prefill_penalty_factor=unpinned_prefill_penalty_factor,
+    )
 
-    if not sticky_prefix_routing and replicas > 1:
-        warm_s *= unpinned_prefill_penalty_factor
-
-    needs_scale_out = replicas > baseline_warm_replicas
-    cold_pod_only_s = warm_s + (pod_cold_boot_s if needs_scale_out else 0.0)
-    cold_from_zero_node_s = warm_s + (
-        (node_provision_s + pod_cold_boot_s) if needs_scale_out else 0.0
+    cold_pod_only_s, unclaimed_warm_node = _simulate_shared_queue_cold_scale_out(
+        courses=courses,
+        total_replicas=replicas,
+        warm_replicas=baseline_warm_replicas,
+        boot_s=pod_cold_boot_s,
+        single_course_serial_s=single_course_serial_s,
+        four_course_pipelined_s=four_course_pipelined_s,
+        apply_unpinned_penalty=not sticky_prefix_routing,
+        unpinned_prefill_penalty_factor=unpinned_prefill_penalty_factor,
+    )
+    cold_from_zero_node_s, unclaimed_karpenter = _simulate_shared_queue_cold_scale_out(
+        courses=courses,
+        total_replicas=replicas,
+        warm_replicas=baseline_warm_replicas,
+        boot_s=node_provision_s + pod_cold_boot_s,
+        single_course_serial_s=single_course_serial_s,
+        four_course_pipelined_s=four_course_pipelined_s,
+        apply_unpinned_penalty=not sticky_prefix_routing,
+        unpinned_prefill_penalty_factor=unpinned_prefill_penalty_factor,
     )
 
     return {
         "courses": courses,
         "replicas": replicas,
+        "baseline_warm_replicas": baseline_warm_replicas,
         "max_courses_on_busiest_replica": max_courses_per_replica,
         "sticky_prefix_routing": sticky_prefix_routing,
         "warm_fleet_wall_s": round(warm_s, 1),
         "warm_node_cold_pod_wall_s": round(cold_pod_only_s, 1),
+        "unclaimed_courses_at_warm_node_boot": unclaimed_warm_node,
         "karpenter_scale_from_zero_wall_s": round(cold_from_zero_node_s, 1),
+        "unclaimed_courses_at_karpenter_boot": unclaimed_karpenter,
     }
 
 
@@ -326,25 +503,34 @@ REFERENCE_BLACKWELL_G7_2XLARGE: dict[str, Any] = {
             "e2e_max_s": 64.47,
             "e2e_p99_s": None,
             "peak_kv_cache_pct": 54.9,
+            "peak_waiting_reqs_prefill_ramp": 51,
+            "steady_state_waiting_reqs": 32,
             "usd_per_1m_output_tokens": 0.564,
             "comparability_note": (
-                "Queue-stability overload test above --max-num-seqs=32 (0 preemptions, 0 errors). Uses 1,250 output tokens "
-                "(2.06:1 prefill:decode vs 1.03:1 at 2,500 out), so decode tok/s is NOT parity-comparable to 2,500-out runs."
+                "Queue-stability overload test above --max-num-seqs=32 (0 preemptions, 0 errors). "
+                "vllm:num_requests_waiting peaked at 51 during initial chunked-prefill admission "
+                "(--max-num-batched-tokens=8192 admits ~3 of the 2,579-token prompts per step, so 13 were RUNNING "
+                "and 51 WAITING when polled) before settling at 32 steady-state queued requests (64 - 32). "
+                "Uses 1,250 output tokens (2.06:1 prefill:decode vs 1.03:1 at 2,500 out), so decode tok/s is NOT parity-comparable."
             ),
         },
     ],
     "chained_7call_annual_plan_prefix_cached": {
         "single_course_interactive_wall_s": 14.65,
         "single_course_gpu_cost_usd": 0.0103,
+        "heldout_310_strict_pass_rate": 0.9097,
+        "single_course_cost_per_successful_task_usd": compute_cost_per_successful_task(0.0103, 0.9097),
         "four_course_batch_wall_s": 28.86,
         "batch_avg_wall_s_per_course": 7.22,
         "batch_avg_gpu_cost_usd_per_course": 0.0051,
+        "batch_cost_per_successful_task_usd": compute_cost_per_successful_task(0.0051, 0.9097),
         "warm_512_aligned_prefix_cache_hit_pct": 87.6,
         "warm_512_aligned_ttft_s": 0.099,
     },
     "school_40_course_fleet_projections": [
         estimate_fleet_batch_wall_time(courses=40, replicas=1, baseline_warm_replicas=1),
         estimate_fleet_batch_wall_time(courses=40, replicas=4, baseline_warm_replicas=1),
+        estimate_fleet_batch_wall_time(courses=40, replicas=8, baseline_warm_replicas=1),
         estimate_fleet_batch_wall_time(courses=40, replicas=16, baseline_warm_replicas=1),
     ],
 }
@@ -539,11 +725,11 @@ def format_reference_report(ref: dict[str, Any]) -> str:
         [
             "",
             "2. Chained 7-call annual curriculum workflow (512-token GatedDeltaNet prefix-aligned)",
-            f"   Interactive (1 course): {ch['single_course_interactive_wall_s']:.2f}s  (${ch['single_course_gpu_cost_usd']:.4f})",
-            f"   Batch (4 courses, 28x): {ch['four_course_batch_wall_s']:.2f}s total -> {ch['batch_avg_wall_s_per_course']:.2f}s/course  (${ch['batch_avg_gpu_cost_usd_per_course']:.4f}/course)",
+            f"   Interactive (1 course): {ch['single_course_interactive_wall_s']:.2f}s  (${ch['single_course_gpu_cost_usd']:.4f} raw -> ${ch['cost_per_successful_teacher_task_interactive_usd']:.4f}/successful task @ {ch['strict_heldout_pass_rate'] * 100:.2f}% pass)",
+            f"   Batch (4 courses, 28x): {ch['four_course_batch_wall_s']:.2f}s total -> {ch['batch_avg_wall_s_per_course']:.2f}s/course  (${ch['batch_avg_gpu_cost_usd_per_course']:.4f} raw -> ${ch['cost_per_successful_teacher_task_batch_usd']:.4f}/successful course)",
             f"   Warm aligned call:      {ch['warm_512_aligned_prefix_cache_hit_pct']:.1f}% prefix cache hit  |  TTFT={ch['warm_512_aligned_ttft_s'] * 1000:.0f}ms",
             "",
-            "3. 40-course school onboarding projections (warm sticky fleet vs. scale-from-zero cold boot)",
+            "3. 40-course school onboarding projections (shared work queue: warm fleet vs. 1 warm + cold scale-out)",
         ]
     )
     for proj in ref["school_40_course_fleet_projections"]:
