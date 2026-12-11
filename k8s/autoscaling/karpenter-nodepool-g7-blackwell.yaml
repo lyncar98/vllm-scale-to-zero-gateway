@@ -1,0 +1,76 @@
+# Reference Karpenter EC2NodeClass + NodePool for NVIDIA Blackwell `g7.2xlarge`
+# (1x RTX PRO 4500 Blackwell 32 GiB GDDR7, SM120, 440 GB local NVMe SSD).
+#
+# Configures AL2023 `localStorage.strategy: RAID0` for fast S3-to-NVMe weight staging
+# (~25s for 21.81 GiB NVFP4 checkpoints) and `FastImagePull: true` for parallel layer
+# extraction on `vllm/vllm-openai:v0.34.0`.
+apiVersion: karpenter.k8s.aws/v1
+kind: EC2NodeClass
+metadata:
+  name: gpu-blackwell-g7
+spec:
+  amiFamily: AL2023
+  amiSelectorTerms:
+    - alias: al2023@latest
+  role: REPLACE_WITH_KARPENTER_NODE_IAM_ROLE
+  instanceStorePolicy: RAID0
+  subnetSelectorTerms:
+    - tags:
+        karpenter.sh/discovery: REPLACE_WITH_CLUSTER_NAME
+  securityGroupSelectorTerms:
+    - tags:
+        karpenter.sh/discovery: REPLACE_WITH_CLUSTER_NAME
+  blockDeviceMappings:
+    - deviceName: /dev/xvda
+      ebs:
+        volumeSize: 150Gi
+        volumeType: gp3
+        iops: 6000
+        throughput: 600
+        encrypted: true
+        deleteOnTermination: true
+  userData: |
+    apiVersion: node.eks.aws/v1alpha1
+    kind: NodeConfig
+    spec:
+      featureGates:
+        FastImagePull: true
+      instance:
+        localStorage:
+          strategy: RAID0
+---
+apiVersion: karpenter.sh/v1
+kind: NodePool
+metadata:
+  name: gpu-blackwell-g7
+spec:
+  template:
+    metadata:
+      labels:
+        inference.example.com/pool: gpu-blackwell
+        inference.example.com/accelerator-gen: blackwell
+    spec:
+      nodeClassRef:
+        group: karpenter.k8s.aws
+        kind: EC2NodeClass
+        name: gpu-blackwell-g7
+      taints:
+        - key: nvidia.com/gpu
+          value: "true"
+          effect: NoSchedule
+      requirements:
+        - key: kubernetes.io/arch
+          operator: In
+          values: ["amd64"]
+        - key: node.kubernetes.io/instance-type
+          operator: In
+          values: ["g7.2xlarge"]
+        - key: karpenter.sh/capacity-type
+          operator: In
+          values: ["spot", "on-demand"]
+  limits:
+    nvidia.com/gpu: "8"
+    cpu: "64"
+  disruption:
+    consolidationPolicy: WhenEmpty
+    consolidateAfter: 10m

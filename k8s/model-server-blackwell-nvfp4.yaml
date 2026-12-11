@@ -1,0 +1,156 @@
+# Reference Blackwell SM120 single-GPU deployment (`g7.2xlarge`, 1x RTX PRO 4500 32 GiB GDDR7)
+# serving a 21.81 GiB NVIDIA ModelOpt `W4A16_NVFP4` + `FP8`-attn + `FP8`-KV checkpoint
+# (e.g. `ChatLPO/qwen36-chile-sft-v3-nvfp4` or `nvidia/Qwen3.6-35B-A3B-NVFP4`).
+#
+# Key changes vs. the v0.2 L40S (`g6e.2xlarge`) baked-image profile:
+#   1. Decouples 21.8 GiB model weights from the container image: an `initContainer`
+#      syncs pinned immutable weights from S3 onto the node's local 440 GB NVMe RAID0
+#      volume in ~25 seconds (~872 MiB/s) via IRSA.
+#   2. Runs `vllm/vllm-openai:v0.34.0` with SM120 Marlin FP4 MoE kernels
+#      (`--moe-backend marlin`), FlashInfer TRT-LLM XQA decode
+#      (`--attention-backend FLASHINFER --attention-config '{"use_trtllm_attention":true}'`),
+#      `--kv-cache-dtype fp8`, `--block-size 128`, and `--enable-prefix-caching`.
+#   3. Allocates 187,785 physical FP8 KV cache tokens on a single 32 GiB GPU at
+#      `--gpu-memory-utilization 0.90` and `--max-num-seqs 32`, reaching 190.5 tok/s
+#      single-stream (154 ms TTFT) and 1,300.5 tok/s at c=32 ($0.538 / 1M out tokens).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: model-server
+  namespace: inference
+  labels:
+    app.kubernetes.io/name: model-server
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: model-server
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: model-server
+    spec:
+      serviceAccountName: model-server
+      nodeSelector:
+        inference.example.com/pool: gpu-blackwell
+      tolerations:
+        - key: nvidia.com/gpu
+          operator: Equal
+          value: "true"
+          effect: NoSchedule
+      terminationGracePeriodSeconds: 60
+      initContainers:
+        - name: model-sync
+          image: public.ecr.aws/aws-cli/aws-cli:2.22.0
+          command:
+            - /bin/sh
+            - -ec
+            - |
+              MARKER="/models/.synced-uri"
+              if [ -f "${MARKER}" ] && [ "$(cat "${MARKER}")" = "${MODEL_S3_URI}" ]; then
+                echo "NVFP4 weights already staged on NVMe for ${MODEL_S3_URI}; skipping sync."
+                exit 0
+              fi
+              echo "Syncing ${MODEL_S3_URI} -> /models ..."
+              aws s3 sync "${MODEL_S3_URI}" /models --only-show-errors --delete
+              printf '%s' "${MODEL_S3_URI}" > "${MARKER}"
+          env:
+            - name: MODEL_S3_URI
+              value: "s3://YOUR-MODEL-ARTIFACT-BUCKET/models/qwen36-chile-sft-v3-nvfp4/PINNED_REVISION"
+            - name: AWS_S3_MAX_CONCURRENT_REQUESTS
+              value: "32"
+            - name: HOME
+              value: "/tmp"
+          resources:
+            requests:
+              cpu: "2"
+              memory: 2Gi
+            limits:
+              memory: 4Gi
+          volumeMounts:
+            - name: models
+              mountPath: /models
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+      containers:
+        - name: vllm
+          image: vllm/vllm-openai:v0.34.0
+          command:
+            - /bin/sh
+            - -c
+            - |
+              exec vllm serve /models \
+                --served-model-name "${SERVED_MODEL_NAME}" \
+                --host 0.0.0.0 \
+                --port 8000 \
+                --trust-remote-code \
+                --tensor-parallel-size 1 \
+                --gpu-memory-utilization "${GPU_MEMORY_UTILIZATION:-0.90}" \
+                --max-model-len "${MAX_MODEL_LEN:-8192}" \
+                --max-num-seqs "${MAX_NUM_SEQS:-32}" \
+                --max-num-batched-tokens "${MAX_NUM_BATCHED_TOKENS:-8192}" \
+                --block-size 128 \
+                --scheduling-policy fcfs \
+                --enable-chunked-prefill \
+                --async-scheduling \
+                --enable-prefix-caching \
+                --kv-cache-dtype fp8 \
+                --attention-backend FLASHINFER \
+                --attention-config '{"use_trtllm_attention":true}' \
+                --moe-backend marlin \
+                --language-model-only \
+                --enable-auto-tool-choice \
+                --tool-call-parser "${TOOL_CALL_PARSER:-qwen3_coder}" \
+                --reasoning-parser "${REASONING_PARSER:-qwen3}" \
+                --no-enable-log-requests
+          ports:
+            - name: http
+              containerPort: 8000
+          env:
+            - name: SERVED_MODEL_NAME
+              value: "qwen36-nvfp4"
+            - name: VLLM_NVFP4_GEMM_BACKEND
+              value: "marlin"
+            - name: PYTORCH_CUDA_ALLOC_CONF
+              value: "expandable_segments:True"
+            - name: HF_HUB_OFFLINE
+              value: "1"
+          resources:
+            limits:
+              nvidia.com/gpu: "1"
+              memory: 28Gi
+            requests:
+              nvidia.com/gpu: "1"
+              cpu: "6"
+              memory: 22Gi
+          startupProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 10
+            failureThreshold: 90
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 10
+          volumeMounts:
+            - name: models
+              mountPath: /models
+              readOnly: true
+            - name: dshm
+              mountPath: /dev/shm
+      volumes:
+        # Backed by the g7.2xlarge 440 GB local NVMe RAID0 instance store mounted by AL2023 NodeConfig.
+        - name: models
+          hostPath:
+            path: /mnt/k8s-disks/0/models
+            type: DirectoryOrCreate
+        - name: dshm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 8Gi

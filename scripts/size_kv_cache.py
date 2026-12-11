@@ -231,6 +231,33 @@ class InstanceSpec:
 
 
 MODELS: dict[str, ModelSpec] = {
+    "qwen3.6-35b-a3b-nvfp4": ModelSpec(
+        key="qwen3.6-35b-a3b-nvfp4",
+        repo_id="ChatLPO/qwen36-chile-sft-v3-nvfp4",
+        revision="87440ef2c0409522ce2374ab7a27bf4b4e2cf919",
+        precision="W4A16_NVFP4 (MoE/MLP) + FP8 (GQA/DeltaNet attn & KV) + FP32 (DeltaNet state)",
+        weights_gib=21.81,
+        native_max_position_embeddings=262_144,
+        recommended_complex_task_context=131_072,
+        total_layers=40,
+        full_attention_layers=10,
+        kv_heads=2,
+        head_dim=256,
+        kv_dtype_bytes=1,
+        linear_attention_layers=30,
+        linear_key_heads=16,
+        linear_key_head_dim=128,
+        linear_value_heads=32,
+        linear_value_head_dim=128,
+        linear_conv_kernel_dim=4,
+        recurrent_dtype_bytes=4,
+        conv_dtype_bytes=2,
+        vision_tower_overhead_gib=8.0,
+        runtime_workspace_gib=1.50,
+        # Reconciled against measured vLLM 0.34.0 startup logs on g7.2xlarge (31.36 GiB physical,
+        # --gpu-memory-utilization 0.90, --max-num-seqs 32 -> 187,785 physical FP8 KV cache tokens).
+        hybrid_page_overhead_factor=1.6696,
+    ),
     "qwen3.6-35b-a3b-fp8": ModelSpec(
         key="qwen3.6-35b-a3b-fp8",
         repo_id="Qwen/Qwen3.6-35B-A3B-FP8",
@@ -328,6 +355,17 @@ def build_instances(*, l40s_vram_gib: float = 44.99) -> tuple[InstanceSpec, ...]
             vcpus=4,
             host_ram_gib=16,
             hourly_usd_est=1.006,
+        ),
+        InstanceSpec(
+            name="g7.2xlarge",
+            gpu_model="1x NVIDIA RTX PRO 4500 Blackwell",
+            gpu_count=1,
+            vram_gib=31.36,
+            nominal_marketing_gb=32,
+            aws_spec_gib=32.0,
+            vcpus=8,
+            host_ram_gib=32,
+            hourly_usd_est=2.520,
         ),
         InstanceSpec(
             name="g6e.2xlarge",
@@ -685,6 +723,46 @@ def format_report(report: dict) -> str:
     return "\n".join(lines)
 
 
+def plan_hybrid_prefix_cache_alignment(
+    shared_prefix_tokens: int,
+    *,
+    block_size: int = 128,
+    linear_checkpoint_blocks: int = 4,
+) -> dict:
+    """Compute cacheable prefix tokens for hybrid GatedDeltaNet + GQA models on vLLM.
+
+    Why `< 512`-token system prompts get 0.0% prefix-cache hits on Qwen3.6-35B-A3B:
+      Standard GQA layers cache KV blocks every `block_size` tokens (e.g. 128),
+      but the 30 GatedDeltaNet linear-attention layers must snapshot a recurrent
+      state matrix `S_t` (`2.05 MiB` per layer) at coarser checkpoint intervals
+      (`linear_checkpoint_blocks * block_size` = 4 * 128 = 512 tokens in vLLM 0.34.0).
+      Any shared prefix shorter than 512 tokens crosses zero recurrent checkpoints
+      and produces a 0.0% hybrid prefix-cache hit rate.
+    """
+    if shared_prefix_tokens < 0:
+        raise ValueError("shared_prefix_tokens must be non-negative")
+    if block_size <= 0 or linear_checkpoint_blocks <= 0:
+        raise ValueError("block_size and linear_checkpoint_blocks must be positive")
+
+    boundary = block_size * linear_checkpoint_blocks
+    cached_tokens = (shared_prefix_tokens // boundary) * boundary
+    uncached_tail = shared_prefix_tokens - cached_tokens
+    tokens_to_next_boundary = 0 if uncached_tail == 0 and shared_prefix_tokens > 0 else (boundary - uncached_tail)
+    hit_ratio = (cached_tokens / shared_prefix_tokens) if shared_prefix_tokens > 0 else 0.0
+
+    return {
+        "shared_prefix_tokens": shared_prefix_tokens,
+        "block_size": block_size,
+        "linear_checkpoint_blocks": linear_checkpoint_blocks,
+        "checkpoint_boundary_tokens": boundary,
+        "cacheable_prefix_tokens": cached_tokens,
+        "uncached_tail_tokens": uncached_tail,
+        "tokens_to_next_boundary": tokens_to_next_boundary,
+        "theoretical_max_prefix_hit_rate": round(hit_ratio, 4),
+        "will_hit_cache": cached_tokens > 0,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Size vLLM hybrid KV/DeltaNet cache and GPU instance from measured workload baseline.",
@@ -744,11 +822,31 @@ def main(argv: list[str] | None = None) -> int:
         help="Do not pass --language-model-only (keeps ~8 GiB vision encoder overhead).",
     )
     parser.add_argument(
+        "--prefix-tokens",
+        type=int,
+        default=None,
+        help="Optional shared static prefix length to evaluate against the 512-token Hybrid GatedDeltaNet checkpoint boundary.",
+    )
+    parser.add_argument(
         "--json",
         action="store_true",
         help="Emit structured JSON instead of the human-readable report.",
     )
     args = parser.parse_args(argv)
+
+    if args.prefix_tokens is not None:
+        alignment = plan_hybrid_prefix_cache_alignment(args.prefix_tokens)
+        if args.json:
+            print(json.dumps(alignment, indent=2, sort_keys=True))
+        else:
+            print(
+                f"Shared prefix: {alignment['shared_prefix_tokens']:,} tokens  |  "
+                f"Hybrid DeltaNet checkpoint boundary: {alignment['checkpoint_boundary_tokens']} tokens  |  "
+                f"Cacheable: {alignment['cacheable_prefix_tokens']:,} tokens "
+                f"({alignment['theoretical_max_prefix_hit_rate'] * 100:.1f}% max prefix hit; "
+                f"+{alignment['tokens_to_next_boundary']} tokens to next checkpoint)"
+            )
+        return 0
 
     baseline = WorkloadBaseline(
         peak_run_input_tokens=args.peak_input_tokens,

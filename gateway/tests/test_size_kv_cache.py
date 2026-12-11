@@ -102,3 +102,39 @@ def test_cli_json_output_is_valid(capsys):
     assert doc["sizing"]["recommended_instance"] == "g6e.2xlarge"
     assert doc["sizing"]["target_max_model_len"] == 49_152
     assert "--tool-call-parser qwen3_coder" in doc["sizing"]["vllm_flags"]
+
+
+def test_nvfp4_model_on_blackwell_g7_2xlarge_reconciles_187k_physical_fp8_kv_tokens():
+    report = size_kv_cache.build_sizing_report(
+        model_key="qwen3.6-35b-a3b-nvfp4",
+        baseline=size_kv_cache.WorkloadBaseline(target_concurrency=32),
+        gpu_memory_utilization=0.90,
+        sizing_mode="qwen-128k",
+    )
+    assert report["sizing"]["recommended_instance"] == "g7.2xlarge"
+    by_name = {inst["instance"]: inst for inst in report["instances"]}
+    g7 = by_name["g7.2xlarge"]
+    assert g7["fits"] is True
+    assert g7["fits_per_invocation_target"] is True
+    assert g7["fits_cumulative_heuristic"] is True
+    assert g7["fits_qwen_128k_recommendation"] is True
+    assert 187_000 <= g7["modeled_kv_token_capacity"] <= 188_500
+
+
+def test_hybrid_deltanet_512_token_prefix_cache_checkpoint_alignment(capsys):
+    short_sys = size_kv_cache.plan_hybrid_prefix_cache_alignment(115)
+    assert short_sys["will_hit_cache"] is False
+    assert short_sys["cacheable_prefix_tokens"] == 0
+    assert short_sys["tokens_to_next_boundary"] == 397
+
+    chained_unit = size_kv_cache.plan_hybrid_prefix_cache_alignment(2_483)
+    assert chained_unit["will_hit_cache"] is True
+    assert chained_unit["cacheable_prefix_tokens"] == 2_048
+    assert round(chained_unit["theoretical_max_prefix_hit_rate"] * 100, 1) == 82.5
+
+    rc = size_kv_cache.main(["--prefix-tokens", "2048", "--json"])
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["cacheable_prefix_tokens"] == 2_048
+    assert out["tokens_to_next_boundary"] == 0
+
